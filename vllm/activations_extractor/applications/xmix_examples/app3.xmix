@@ -5,4 +5,4 @@ self.steer_refusal_vec = SteeringVectorDotSubtractNormalized(hidden_size = self.
 self.condition_projector = torch.full((self.model_config.hidden_size,self.model_config.hidden_size), 0.1, device=self.device, dtype=torch.float32)
 self.cosine_similarity_instance = CondProjCosSim(condition_projector= self.condition_projector , threshold=0.2, max_tokens = 2048)
 
-m.write(self.steer_refusal_vec.run).layer[15:23].submodule("mlp.post").cond(self.cosine_similarity_instance.gates("vec_indices").layer([12]).submodule("mlp.post"))
+m.write(self.steer_refusal_vec.run).layer[12:20].submodule("mlp.post").cond(self.cosine_similarity_instance.gates("vec_indices").layer([1]).submodule("mlp.post"))

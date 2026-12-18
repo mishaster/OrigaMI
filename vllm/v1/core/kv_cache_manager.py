@@ -341,6 +341,63 @@ class KVCacheManager:
         """
         self.coordinator.free(request.request_id)
 
+    # ── XMIX_MEM_TOGGLE: elastic tail ───────────────────────────────────
+    def grow_tail(self, num_blocks: int) -> None:
+        self.block_pool.grow_tail(num_blocks)
+
+    def shrink_tail(self, num_blocks: int) -> None:
+        self.block_pool.shrink_tail(num_blocks)
+
+    def requests_holding_blocks_from(self, first_block_id: int) -> set[str]:
+        """Ids of requests that own any block with id >= first_block_id."""
+        owners: set[str] = set()
+        for manager in self.coordinator.single_type_managers:
+            for req_id, blocks in manager.req_to_blocks.items():
+                if any(b.block_id >= first_block_id and not b.is_null
+                       for b in blocks):
+                    owners.add(req_id)
+        return owners
+
+    def count_tail_in_use(self, cut: int) -> int:
+        return self.block_pool.count_tail_in_use(cut)
+
+    def count_free_below(self, cut: int) -> int:
+        return self.block_pool.count_free_below(cut)
+
+    def exclusive_blocks(self, request_id: str, cut: int) -> tuple[int, int]:
+        """(tail, base) counts of the blocks only this request holds, i.e.
+        what freeing it returns to the pool on each side of `cut`."""
+        tail = base = 0
+        for blocks in self.coordinator.get_blocks(request_id):
+            for b in blocks:
+                if b.is_null or b.ref_cnt != 1:
+                    continue
+                if b.block_id >= cut:
+                    tail += 1
+                else:
+                    base += 1
+        return tail, base
+
+    def migrate_tail_blocks(self, cut: int) -> list[tuple[int, int]]:
+        """Re-home the in-use blocks with id >= cut (BlockPool.
+        migrate_tail_blocks) and rewrite every request's block list to the
+        new ids. Returns the (src_id, dst_id) pairs the workers must copy."""
+        moves = self.block_pool.migrate_tail_blocks(cut)
+        if moves:
+            for manager in self.coordinator.single_type_managers:
+                for blocks in manager.req_to_blocks.values():
+                    for i, b in enumerate(blocks):
+                        dst = moves.get(b.block_id)
+                        if dst is not None:
+                            blocks[i] = dst
+        return sorted((src, dst.block_id) for src, dst in moves.items())
+
+    def request_block_ids(self, request_id: str) -> tuple[list[int], ...]:
+        """Block ids per KV-cache group: the scheduler-side truth the
+        workers' block tables are checked against after a shrink."""
+        return tuple([b.block_id for b in blocks]
+                     for blocks in self.coordinator.get_blocks(request_id))
+
     def reset_prefix_cache(self) -> bool:
         """Reset prefix cache. This function may be used in RLHF
         flows to invalidate prefix caching after the weights are updated,

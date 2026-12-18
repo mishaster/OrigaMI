@@ -225,7 +225,7 @@ main() {
     # Run Benchmark
     # =============================================================================
     OUTPUT_FILE="all_runs_results_$(date +"%Y%m%d_%H%M").jsonl"
-    cd /home/michael.blum/vLLM_Patched/
+    cd "$(dirname "$0")/../../.."  # repo root
     > $OUTPUT_FILE
     for i in {1..15}
     do

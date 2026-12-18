@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import ast
 import re
-import warnings
 
 from vllm.activations_extractor.xmix.errors import XmixError
 from vllm.activations_extractor.xmix.ir import (
@@ -51,6 +50,9 @@ def parse_and_validate(path: str) -> ParseResult:
     # and record any ``<name> = <Class>(...)`` so variable-reference ops can
     # resolve their class for static .run/arity validation.
     class_map: dict[str, str] = {}
+    # <dotted target> -> {ctor arg: source text (default injected)} for every
+    # SPEC-known construction; lets the semantic pass compare e.g. max_tokens.
+    ctor_args: dict[str, dict[str, str]] = {}
     stmt_nodes: list[ast.Call] = []
     pre_nodes: list[tuple[ast.AST, str, tuple[str, ...]]] = []
     for node in tree.body:
@@ -60,7 +62,7 @@ def parse_and_validate(path: str) -> ParseResult:
         # Validate any `self.x = KnownClass(...)` construction against its SPEC
         # arg schema; the returned text has defaults injected (or is None ⇒ keep
         # the verbatim source). Raises a located XmixError on a bad construction.
-        augmented = _validate_construction(path, node, src)
+        augmented = _validate_construction(path, node, src, ctor_args)
         segment = augmented if augmented is not None \
             else ast.get_source_segment(src, node)
         pre_nodes.append((node, segment if segment is not None else "",
@@ -80,7 +82,154 @@ def parse_and_validate(path: str) -> ParseResult:
     ]
     statements = [_parse_statement(path, call, class_map) for call in stmt_nodes]
     model = _scan_model(src, path)
+    _validate_submodules_for_model(statements, model)
+    _check_semantics(statements, ctor_args)
     return ParseResult(tuple(preamble), tuple(statements), model)
+
+
+def _validate_submodules_for_model(statements, model: str) -> None:
+    """Reject submodules this model family does not implement.
+
+    ``_validate_submodule`` runs before the ``#model:`` pragma is resolved, so it
+    can only check that a submodule exists at all. A submodule whose setter is
+    implemented for some families but not others carries a ``"models"``
+    allowlist; without this pass such an app compiles cleanly and then dies at
+    model load with a bare AttributeError.
+    """
+    for stmt in statements:
+        sites = [(stmt.submodule, stmt.loc)]
+        # Model-scope conds have submodule "" and occupy no per-layer slot —
+        # same test _footprint_tags uses.
+        if stmt.cond is not None and not stmt.cond.model_level:
+            sites.append((stmt.cond.submodule, stmt.cond.loc))
+        for submodule, loc in sites:
+            supported = SPEC["submodules"][submodule].get("models")
+            if supported is not None and model not in supported:
+                raise XmixError(
+                    loc,
+                    f"submodule '{submodule}' is not implemented for "
+                    f"model '{model}'",
+                    alternatives=[
+                        s for s, v in SPEC["submodules"].items()
+                        if v.get("models") is None or model in v["models"]
+                    ],
+                )
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# MI-semantic checks (static, SPEC-driven; run once every statement is parsed)
+# ──────────────────────────────────────────────────────────────────────────
+
+def _check_semantics(statements, ctor_args: dict[str, dict[str, str]]) -> None:
+    """Reject statements that parse but cannot mean what they say.
+
+    * verb/flag: ``m.write`` must name a write op, ``m.read`` a read op (the
+      installed flag always comes from SPEC, so a mismatch silently installed
+      the other direction before).
+    * tensor kind: the op must accept the activation the site exposes.
+    * cond ordering: a per-layer condition must run before its steerer in the
+      same forward, compared as (layer, site rank); ``.layer("all")`` steerers
+      cannot take a per-layer condition (layer 0 precedes any cond layer).
+    * gate sink: ``.gates("<buf>")`` must name one of the op's declared sinks.
+    * max_tokens: cond and steerer literals must agree (the sink is indexed
+      by row; a size mismatch fails the runtime shape assert at install).
+    """
+    for stmt in statements:
+        op = SPEC["ops"][stmt.op_name]
+        have = "write" if stmt.op is OpKind.WRITE else "read"
+        want = "write" if op.flag == "w" else "read"
+        if have != want:
+            raise XmixError(
+                stmt.loc,
+                f"m.{have}(...) of {want} op {stmt.op_name}; use m.{want}(...)",
+                alternatives=(want,))
+        _check_kind(stmt.loc, stmt.op_name, op.kinds, stmt.submodule)
+
+        cond = stmt.cond
+        if cond is None:
+            continue
+        cond_name, cspec = _cond_spec(cond)
+        if cspec.get("flag") != "r":
+            raise XmixError(
+                cond.loc, f"condition {cond_name} must be a read op "
+                f"(flag 'r'), got flag '{cspec.get('flag')}'")
+        if not cond.model_level:
+            _check_kind(cond.loc, cond_name, cspec.get("kinds", ()),
+                        cond.submodule)
+            _check_cond_order(stmt, cond, op.flag)
+        if cond.gate_buffer is not None and cond.gate_buffer not in op.gates:
+            if not op.gates:
+                raise XmixError(
+                    cond.loc, f"{stmt.op_name} declares no gate sinks and "
+                    f"cannot take .cond(...)")
+            raise XmixError(
+                cond.loc,
+                f"'{cond.gate_buffer}' is not a gate sink of {stmt.op_name}",
+                alternatives=op.gates)
+        _check_max_tokens(stmt, cond, ctor_args)
+
+
+def _cond_spec(cond: CondClause) -> tuple[str, dict]:
+    """(display name, SPEC entry) of a cond clause, either form."""
+    if cond.instance_expr is not None:
+        return cond.cond_cls, SPEC["cond_instances"][cond.cond_cls]
+    return cond.probe_op, SPEC["cond_ops"][cond.probe_op]
+
+
+def _check_kind(loc: SourceLoc, name: str, kinds: tuple[str, ...],
+                submodule: str) -> None:
+    site_kind = SPEC["submodules"][submodule]["kind"]
+    if site_kind not in kinds:
+        raise XmixError(
+            loc,
+            f"{name} works on '{'/'.join(kinds)}' activations; submodule "
+            f"'{submodule}' exposes '{site_kind}'",
+            alternatives=[s for s, v in SPEC["submodules"].items()
+                          if v["kind"] in kinds])
+
+
+def _check_cond_order(stmt: Statement, cond: CondClause, flag: str) -> None:
+    if stmt.all_layers:
+        raise XmixError(
+            cond.loc,
+            f"a per-layer condition (layer(s) {list(cond.layers)}) cannot gate "
+            f'a .layer("all") steerer: layer 0 would run before the mask is '
+            f"populated; list the steered layers or use a model-scope condition")
+    c = (max(cond.layers), SPEC["submodules"][cond.submodule]["rank"])
+    w = (min(stmt.layers), SPEC["submodules"][stmt.submodule]["rank"])
+    # Read hooks run before write hooks at one site, so a write may share its
+    # condition's (layer, site); a gated *read* op would race on install order.
+    if c < w or (c == w and flag == "w"):
+        return
+    raise XmixError(
+        cond.loc,
+        f"cond at layer {c[0]} '{cond.submodule}' must run before steered "
+        f"layer {w[0]} '{stmt.submodule}' so the mask is populated before use")
+
+
+def _check_max_tokens(stmt: Statement, cond: CondClause,
+                      ctor_args: dict[str, dict[str, str]]) -> None:
+    if stmt.instance_expr is None or cond.instance_expr is None:
+        return  # synthesized op/probe: sized from the runtime _max_tokens name
+    a = _int_text(ctor_args.get(stmt.instance_expr, {}).get("max_tokens"))
+    b = _int_text(ctor_args.get(cond.instance_expr, {}).get("max_tokens"))
+    if a is not None and b is not None and a != b:
+        raise XmixError(
+            cond.loc,
+            f"max_tokens mismatch: {cond.instance_expr} has {b}, "
+            f"{stmt.instance_expr} has {a}; the gate sink is indexed per row "
+            f"so both must agree")
+
+
+def _int_text(text: str | None) -> int | None:
+    """int value of a source-text int literal, else None (non-literal exprs
+    such as ``self.max_num_tokens`` are not compared)."""
+    if text is None:
+        return None
+    try:
+        return int(text.strip())
+    except ValueError:
+        return None
 
 
 _MODEL_RE = re.compile(r"^#\s*model\s*:\s*(\S+)")
@@ -197,11 +346,13 @@ def _arg_schema(cls_name: str):
     return _NOT_SPEC
 
 
-def _validate_construction(path: str, node: ast.AST, src: str) -> str | None:
+def _validate_construction(path: str, node: ast.AST, src: str,
+                           ctor_args: dict[str, dict[str, str]]) -> str | None:
     """Validate a ``<target> = KnownClass(...)`` preamble construction against the
     class's SPEC arg schema. Required args must be present; unknown args are an
     error; omitted optional args get their default injected. Returns the rewritten
     construction text when defaults were injected, else None (keep verbatim).
+    Records the resolved args per target in ``ctor_args``.
     Raises a located :class:`XmixError` for any violation."""
     if not (isinstance(node, ast.Assign) and isinstance(node.value, ast.Call)
             and isinstance(node.value.func, ast.Name)):
@@ -243,6 +394,10 @@ def _validate_construction(path: str, node: ast.AST, src: str) -> str | None:
             _loc(path, call),
             f"{cls_name}: missing required argument(s): {', '.join(missing)}")
 
+    resolved = {k: provided.get(k, schema[k]) for k in keys}
+    for t in _segment_targets(node):
+        ctor_args[t] = resolved
+
     if all(k in provided for k in keys):
         return None  # nothing to inject — preserve the user's verbatim text
 
@@ -266,7 +421,15 @@ def _is_m_statement(node: ast.AST) -> bool:
 
 
 def _collect_assignment(node: ast.AST, class_map: dict[str, str]) -> None:
-    """Record ``<dotted target> = <ClassName>(...)`` assignments by class name."""
+    """Record ``<dotted target> = <ClassName>(...)`` assignments by class name.
+
+    Also looks one level into ``with ...:`` bodies, so a construction wrapped
+    in ``with app_memory_pool("key"):`` (XMIX_MEM_TOGGLE) still resolves.
+    Such constructions are kept verbatim (no SPEC default injection)."""
+    if isinstance(node, ast.With):
+        for inner in node.body:
+            _collect_assignment(inner, class_map)
+        return
     if not (isinstance(node, ast.Assign) and isinstance(node.value, ast.Call)
             and isinstance(node.value.func, ast.Name)):
         return
@@ -278,7 +441,10 @@ def _collect_assignment(node: ast.AST, class_map: dict[str, str]) -> None:
 
 
 def _segment_targets(node: ast.AST) -> tuple[str, ...]:
-    """Dotted assignment targets of a top-level node (empty for non-Assign)."""
+    """Dotted assignment targets of a top-level node (empty for non-Assign);
+    a ``with`` body contributes its own assignments' targets."""
+    if isinstance(node, ast.With):
+        return tuple(n for inner in node.body for n in _segment_targets(inner))
     if not isinstance(node, ast.Assign):
         return ()
     names = [_dotted_name(t) for t in node.targets]
@@ -649,13 +815,12 @@ def _parse_cond_probe(path: str, cond_call: ast.Call, base: ast.Name,
             f"{probe_op}.{compare_op} expects {compare_spec.arity} arg(s), got {len(args)}",
         )
     if compare_spec.builder_path is None:
-        warnings.warn(
-            f"xmix: compare op '{probe_op}.{compare_op}' has no bridge builder "
-            f"registered in SPEC; conditional mask wiring will be skipped at "
-            f"install time (probe runs read-only). Define a factory and set its "
-            f"dotted path in SPEC to enable conditional steering.",
-            stacklevel=2,
-        )
+        raise XmixError(
+            _loc(path, compare_call),
+            f"compare op '{probe_op}.{compare_op}' has no bridge builder "
+            f"registered in SPEC, so the mask would never be written (the probe "
+            f"would run read-only); define a factory and set its dotted path "
+            f"as builder_path to enable conditional steering")
 
     layers, submodule = _parse_cond_tail(path, cond_call, links[1:])
     return CondClause(

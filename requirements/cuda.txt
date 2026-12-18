@@ -12,3 +12,6 @@ torchvision==0.24.0 # Required for phi3v processor. See https://github.com/pytor
 xformers==0.0.33.post1; platform_system == 'Linux' and platform_machine == 'x86_64'  # Requires PyTorch >= 2.9
 # FlashInfer should be updated together with the Dockerfile
 flashinfer-python==0.5.2
+# xMIx: CUDA driver API bindings (cuGraphNodeSetEnabled, cuMem*) used by
+# vllm/compilation/cuda_graph.py, activations_extractor/app_memory.py and toggle_registry.py
+cuda-python==13.0.3

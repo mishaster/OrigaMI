@@ -25,6 +25,10 @@ from vllm.lora.request import LoRARequest
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.cache import engine_receiver_cache_from_config
 from vllm.tasks import POOLING_TASKS, SupportedTask
+from vllm.activations_extractor.toggle_registry import (
+    note_app_toggle,
+    set_write_apps,
+)
 from vllm.transformers_utils.config import maybe_register_config_serialize_by_value
 from vllm.utils.gc_utils import (
     freeze_gc_heap,
@@ -197,6 +201,22 @@ class EngineCore:
             self.request_block_hasher = get_request_block_hasher(
                 scheduler_block_size, caching_hash_fn
             )
+            # xMIx: the block hash keys on the effective write-app set. The
+            # write apps were installed in the workers by the warm-up
+            # _dummy_run inside _initialize_kv_caches above; one RPC, like
+            # the API server's get_app_names.
+            try:
+                per_rank = self.model_executor.collective_rpc("get_write_app_aliases")
+            except Exception as e:  # worker without the xMIx RPC (non-GPU)
+                logger.warning(
+                    "xMIx: get_write_app_aliases failed (%s); prefix-cache "
+                    "keys fall back to the literal vllm_xargs.apps selection "
+                    "and will not follow global toggles.", e)
+                set_write_apps(None)
+            else:
+                assert per_rank and all(r == per_rank[0] for r in per_rank), (
+                    f"xMIx: write apps differ across ranks: {per_rank}")
+                set_write_apps(per_rank[0])
 
         self.step_fn = (
             self.step if self.batch_queue is None else self.step_with_batch_queue
@@ -485,6 +505,86 @@ class EngineCore:
     def reset_prefix_cache(self):
         self.scheduler.reset_prefix_cache()
 
+    def set_app_memory(self, app_key: str, enabled: bool) -> dict:
+        """XMIX_MEM_TOGGLE: toggle an app's kernels AND its memory, moving
+        the physical pages between the app and the KV-cache tail.
+
+        disable: workers release the app (kernels off, pages unmapped) and
+        map that many tail blocks, THEN the scheduler grows the pool.
+        enable: the scheduler shrinks the pool first (preempting owners),
+        THEN workers unmap the tail and restore the app. Runs as a utility
+        between steps, so no step interleaves with the two halves.
+        """
+        self._note_app_toggle("set_app_memory", (app_key, enabled))
+        st = getattr(self, "_app_mem", None)
+        if st is None:
+            # released: resolved app_key -> bytes; aliases: request name ->
+            # resolved app_key (the registry lives in the workers, so the
+            # core learns the key from the disable call's reply).
+            st = self._app_mem = {"released": {}, "aliases": {},
+                                  "tail_blocks": 0, "info": None}
+        if st["info"] is None:
+            infos = self.model_executor.collective_rpc("kv_tail_info")
+            assert infos and all(i == infos[0] for i in infos), (
+                f"XMIX_MEM_TOGGLE: kv_tail_info differs across ranks: {infos}")
+            st["info"] = infos[0]
+        info = st["info"]
+        unit = info.get("unit_blocks", 0)
+        page = info.get("page", 0)
+        n_tensors = info.get("n_tensors", 0)
+        cap = info.get("cap_blocks", 0)
+
+        def target_tail() -> int:
+            if not (unit and page and n_tensors):
+                return 0  # XMIX_MEM_TOGGLE_KV=0: release only, no tail
+            total = sum(st["released"].values())
+            return min(cap, (total // (page * n_tensors)) // unit * unit)
+
+        result: dict = {"app_key": app_key, "enabled": enabled}
+        if not enabled:
+            per_rank = self.model_executor.collective_rpc(
+                "toggle_app_memory", args=(app_key, False))
+            key = per_rank[0]["app_key"]
+            nbytes = {r["bytes"] for r in per_rank}
+            assert len(nbytes) == 1, (
+                f"XMIX_MEM_TOGGLE: ranks released different byte counts {per_rank}")
+            st["aliases"][app_key] = key
+            if per_rank[0]["bytes"]:
+                st["released"][key] = per_rank[0]["bytes"]
+            delta = target_tail() - st["tail_blocks"]
+            if delta > 0:
+                self.model_executor.collective_rpc("kv_tail_map", args=(delta,))
+                sched = self.scheduler.resize_kv_tail(delta)
+                sched.pop("moves", None)
+                sched.pop("block_ids", None)
+                result["scheduler"] = sched
+                st["tail_blocks"] += delta
+        else:
+            key = st["aliases"].get(app_key, app_key)
+            st["released"].pop(key, None)
+            delta = st["tail_blocks"] - target_tail()
+            if delta > 0:
+                from vllm.activations_extractor import app_memory
+                sched = self.scheduler.resize_kv_tail(
+                    -delta,
+                    migrate=app_memory.KV_MIGRATE and info.get("migratable", False))
+                # The block moves and the scheduler's block lists go to the
+                # workers (data copy, block-table remap, consistency check),
+                # not into the client reply.
+                moves = sched.pop("moves", [])
+                block_ids = sched.pop("block_ids", None)
+                sched["num_migrated"] = len(moves)
+                result["scheduler"] = sched
+                self.model_executor.collective_rpc(
+                    "kv_tail_unmap", args=(delta, moves, block_ids))
+                st["tail_blocks"] -= delta
+            per_rank = self.model_executor.collective_rpc(
+                "toggle_app_memory", args=(app_key, True))
+        result["results"] = per_rank
+        result["tail_blocks"] = st["tail_blocks"]
+        result["num_gpu_blocks"] = self.scheduler.kv_cache_manager.block_pool.num_gpu_blocks
+        return result
+
     def sleep(self, level: int = 1):
         self.model_executor.sleep(level)
 
@@ -526,7 +626,39 @@ class EngineCore:
         args: tuple = (),
         kwargs: dict[str, Any] | None = None,
     ) -> list[_R]:
-        return self.model_executor.collective_rpc(method, timeout, args, kwargs)
+        self._note_app_toggle("collective_rpc", (method, timeout, args, kwargs))
+        try:
+            return self.model_executor.collective_rpc(method, timeout, args, kwargs)
+        except BaseException:
+            # xMIx: the workers rejected a toggle the key state already
+            # mirrors (e.g. enabling an app whose memory is released). Drop
+            # the cache rather than leave the engine's view ahead of theirs.
+            if method in ("set_kernel_toggle", "toggle_app_memory"):
+                self.scheduler.reset_prefix_cache()
+            raise
+
+    @staticmethod
+    def _note_app_toggle(method_name: str, args) -> None:
+        """xMIx: mirror a write-app toggle into the prefix-cache key state.
+
+        Called on the input thread at decode time (so a request queued behind
+        the toggle already hashes under the new state) and again when the
+        utility executes (the in-process client has no input thread). The
+        transition is idempotent, so applying it twice is harmless. The
+        utility payload arrives msgpack-decoded, i.e. as lists: index it.
+        """
+        if method_name == "set_app_memory":
+            name, enabled, layer = args[0], args[1], -1
+        elif method_name == "collective_rpc" and args and args[0] in (
+                "set_kernel_toggle", "toggle_app_memory"):
+            a = list(args[2] or ()) if len(args) > 2 else []
+            if len(a) < 2:
+                return  # kwargs form: not used by the fork's callers
+            name, enabled = a[0], a[1]
+            layer = a[2] if args[0] == "set_kernel_toggle" and len(a) > 2 else -1
+        else:
+            return
+        note_app_toggle(str(name), bool(enabled), int(layer))
 
     def preprocess_add_request(self, request: EngineCoreRequest) -> tuple[Request, int]:
         """Preprocess the request.
@@ -1025,6 +1157,11 @@ class EngineCoreProc(EngineCore):
                         request = self.preprocess_add_request(request)
                     else:
                         request = generic_decoder.decode(data_frames)
+                        # xMIx: note app toggles here, before any later ADD on
+                        # this socket is hashed (preprocess_add_request above
+                        # runs on this thread; the utility itself runs later).
+                        if request_type == EngineCoreRequestType.UTILITY:
+                            self._note_app_toggle(request[2], request[3])
 
                     # Push to input queue for core busy loop.
                     self.input_queue.put_nowait((request_type, request))

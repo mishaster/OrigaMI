@@ -181,3 +181,46 @@ class LinearProbe(torch.nn.Module):
 
     def run(self, x: torch.Tensor) -> torch.Tensor:
         return self(x)
+
+
+class HeadMeanProbe(torch.nn.Module):
+    """Debug read probe for full-view (TP all-gathered) q/k/v hook points.
+
+    Per token, averages over every head it is handed:
+        output[layer, :n] = x.view(n, H, head_dim).mean(dim=1)
+    and records H in heads_seen[layer]. Installed with tp_view="full", H must be
+    the model's total head count on every rank (e.g. Llama-3.1-8B: 32 for q, 8
+    for k/v) and output must match a TP=1 run; a local-view install at TP=2
+    would see H/2 heads and a different mean.
+
+    CUDA graph safety: buffers are allocated once, sized for max_tokens
+    (>= max_num_batched_tokens, so the profiling run fits), and only written in
+    place.
+    """
+
+    def __init__(
+        self,
+        num_layers: int,
+        head_dim:   int,
+        max_tokens: int,
+        dtype:      torch.dtype = torch.bfloat16,
+        device:     str = "cuda",
+    ):
+        super().__init__()
+        self.head_dim   = head_dim
+        self.max_tokens = max_tokens
+        self.register_buffer('output', torch.zeros(num_layers, max_tokens, head_dim, dtype=dtype, device=device))
+        self.register_buffer('heads_seen', torch.zeros(num_layers, dtype=torch.int32, device=device))
+
+    def forward(self, x: torch.Tensor, layer_idx: int) -> torch.Tensor:
+        n_heads  = x.shape[-1] // self.head_dim
+        n_tokens = x.numel() // x.shape[-1]
+        assert n_tokens <= self.max_tokens, f"{n_tokens} tokens exceed max_tokens={self.max_tokens}"
+
+        out = self.output[layer_idx, :n_tokens]
+        torch.mean(x.view(n_tokens, n_heads, self.head_dim), dim=1, out=out)
+        self.heads_seen[layer_idx].fill_(n_heads)
+        return out
+
+    def run(self, x: torch.Tensor, layer_idx: int) -> torch.Tensor:
+        return self(x, layer_idx)

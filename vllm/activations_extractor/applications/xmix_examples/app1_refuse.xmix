@@ -1,0 +1,6 @@
+refusal_vector_path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))), "activations_extractor", "applications", "arditi_app_1", "direction.pt")
+self.refusal_vector = torch.load(refusal_vector_path, map_location=self.device, weights_only=True).to(self.model_config.dtype)
+self.vec_indices = torch.full((2048,),1, dtype=torch.int32, device=self.device)
+self.steer_refusal_vec = SteeringVectorDotSubtractNormalized(hidden_size = self.model_config.hidden_size, max_tokens = 2048,
+    steering_vector = self.refusal_vector, vec_indices = self.vec_indices, dtype = self.model_config.dtype, device = self.device)
+m.write(self.steer_refusal_vec.run).layer("all").submodule("mlp.post")

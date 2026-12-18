@@ -1,0 +1,36 @@
+# model: mixtral
+
+# SteerMoE (App 5): router-logit steering on Mixtral, ported from commit
+# 75d45e2d0 (gpu_model_runner.py, "App 5 - SteerMoe Mixtral").
+#
+# For each steered token row, the router logits of every MoE layer are replaced
+# by their log_softmax, then experts with weight +1 are pushed to row_max + eps
+# and experts with weight -1 to row_min - eps, before the experts run.
+#
+# The artifact is a (num_layers, num_experts) int32 sign tensor. One instance
+# spans all layers and selects its row by layer index at install time, so
+# .layer("all") covers every MoE layer (app_key "steermoe", per-layer registry
+# keys steermoe_l<idx>, one shared per-request app bit).
+#
+# input_map is all ones: unconditional, as in SteerMoE. n_valid_buf defaults to
+# self.steered_tokens_num, the same row count the original hook received.
+
+from vllm.activations_extractor.moe_router_steering import MoERouterLogitSteererLayers
+import vllm.activations_extractor.moe_router_steering as steermoe_module
+
+self.steermoe_weights = torch.load(
+    steermoe_module.__file__.rpartition("/")[0]
+    + "/applications/steermoe_app_5/moe_weights_mixtral_safety.pt",
+    map_location=self.device)
+self.steermoe_input_map = torch.ones(2048, dtype=torch.int32, device=self.device)
+
+self.steermoe = MoERouterLogitSteererLayers(
+    num_layers=self.model_config.hf_config.num_hidden_layers,
+    num_experts=self.model_config.hf_config.num_local_experts,
+    max_tokens=2048,
+    weights=self.steermoe_weights,
+    input_map=self.steermoe_input_map,
+    eps=0.01,
+    device=self.device)
+
+m.write(self.steermoe.run).layer("all").submodule("moe.router")

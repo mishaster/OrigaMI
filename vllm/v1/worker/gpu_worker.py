@@ -8,6 +8,7 @@ from contextlib import AbstractContextManager, nullcontext
 from types import NoneType
 from typing import TYPE_CHECKING, Any, cast
 
+import numpy as np
 import torch
 import torch.distributed
 import torch.nn as nn
@@ -330,6 +331,18 @@ class Worker(WorkerBase):
         self.available_kv_cache_memory_bytes = (
             self.requested_memory - profile_result.non_kv_cache_memory
         )
+        from vllm.activations_extractor import app_memory
+        if app_memory.KV_ENABLED:
+            # XMIX_MEM_TOGGLE honest budget: app buffers built in __init__
+            # are in none of the three profiling terms (they predate
+            # before_profile and are torch-tracked), so charge them here; the
+            # elastic tail gives exactly this amount back when apps are off.
+            app_bytes = app_memory.total_reclaimable_bytes()
+            self.available_kv_cache_memory_bytes -= app_bytes
+            logger.info(
+                "XMIX mem-toggle: base KV %.2f GiB after charging "
+                "%.2f GiB of reclaimable app memory",
+                GiB(self.available_kv_cache_memory_bytes), GiB(app_bytes))
 
         unrequested_memory = self.init_snapshot.free_memory - self.requested_memory
         logger.debug(
@@ -382,6 +395,10 @@ class Worker(WorkerBase):
         # related to kv cache connector (e.g. kv cache sharing layers).
         ensure_kv_transfer_initialized(self.vllm_config, kv_cache_config)
 
+        from vllm.activations_extractor import app_memory
+        if app_memory.KV_ENABLED and kv_cache_config.kv_cache_tensors:
+            self._init_elastic_kv(kv_cache_config)
+
         if self.vllm_config.model_config.enable_sleep_mode:
             from vllm.device_allocator.cumem import CuMemAllocator
 
@@ -390,6 +407,197 @@ class Worker(WorkerBase):
                 self.model_runner.initialize_kv_cache(kv_cache_config)
         else:
             self.model_runner.initialize_kv_cache(kv_cache_config)
+
+        if self.model_runner.elastic_kv is not None:
+            from vllm.device_allocator.elastic_kv import describe
+            logger.info("XMIX mem-toggle: %s", describe(self.model_runner.elastic_kv))
+            if app_memory.KV_SELFTEST:
+                self.model_runner.elastic_kv.selftest()
+
+    def _init_elastic_kv(self, kv_cache_config: KVCacheConfig) -> None:
+        """XMIX_MEM_TOGGLE: size the elastic tail from the apps' reclaimable
+        bytes (an upper bound; the tail is only mapped as apps actually
+        release memory) and hand the allocator to the model runner.
+
+        Skipped (stock KV allocation, app release/restore still works) when
+        no app has reclaimable memory or the setup is unsupported."""
+        from vllm.activations_extractor import app_memory
+        from vllm.device_allocator.elastic_kv import (
+            ElasticKVCache, conservative_unit_blocks)
+
+        tensors = kv_cache_config.kv_cache_tensors
+        base_blocks = kv_cache_config.num_blocks
+        page = tensors[0].size // base_blocks
+        unit = conservative_unit_blocks(page)
+        unsupported = None
+        if self.vllm_config.model_config.enable_sleep_mode:
+            unsupported = "--enable-sleep-mode"
+        elif self.vllm_config.kv_transfer_config is not None:
+            unsupported = "KV connectors"
+        elif not all(t.size == page * base_blocks for t in tensors):
+            unsupported = "non-uniform per-tensor KV sizes"
+        elif base_blocks % unit != 0:
+            unsupported = "a KV cache smaller than one cuMem allocation unit"
+        if unsupported is not None:
+            logger.warning("XMIX_MEM_TOGGLE: elastic KV tail disabled (%s is "
+                           "not supported); released app memory will not be "
+                           "reused by the KV cache", unsupported)
+            return
+        app_total = app_memory.total_reclaimable_bytes()
+        cap_blocks = (app_total // (page * len(tensors))) // unit * unit
+        if cap_blocks == 0:
+            return  # no app memory to hand to the KV cache: stock allocation
+        self.model_runner.elastic_kv = ElasticKVCache(
+            self.device.index, page, base_blocks, cap_blocks)
+
+    def _debug_scan_tail_refs(self, scheduler_output, when: str) -> None:
+        """XMIX_MEM_TOGGLE_DEBUG=1: before a forward, report any KV block id
+        at or beyond the mapped range in this step's scheduler output or in
+        the runner's block-table / slot-mapping GPU buffers (as left by the
+        previous step). Debug only: syncs the stream."""
+        from vllm.activations_extractor import app_memory
+        if not app_memory.DEBUG:
+            return
+        kv = self.model_runner.elastic_kv
+        limit = kv.base_blocks + kv.mapped_tail_blocks
+        bad: list[str] = []
+        cached = scheduler_output.scheduled_cached_reqs
+        for req_id, ids in zip(cached.req_ids, cached.new_block_ids):
+            if ids is not None and any(b >= limit for g in ids for b in g):
+                bad.append(f"cached {req_id} new_block_ids={ids}")
+        for nr in scheduler_output.scheduled_new_reqs:
+            if any(b >= limit for g in nr.block_ids for b in g):
+                bad.append(f"new {nr.req_id} block_ids max="
+                           f"{max(max(g) for g in nr.block_ids if g)}")
+        # slot_mapping is deliberately not checked: it is recomputed for the
+        # live tokens and -1-filled beyond them in every _prepare_inputs, so a
+        # stale entry here is overwritten before any kernel reads it.
+        for gid, bt in enumerate(
+                self.model_runner.input_batch.block_table.block_tables):
+            lim_k = limit * bt.blocks_per_kv_block
+            bmax = int(bt.block_table.gpu.max())
+            if bmax >= lim_k:
+                rows = (bt.block_table.gpu >= lim_k).any(dim=1).nonzero()
+                bad.append(f"group{gid} block_table.gpu max={bmax} >= {lim_k} "
+                           f"rows={rows.flatten().tolist()[:8]}")
+        if bad:
+            print(f"[mem-toggle {when}] limit={limit} TAIL REFS: "
+                  + "; ".join(bad), flush=True)
+
+    def kv_tail_info(self) -> dict:
+        kv = self.model_runner.elastic_kv
+        if kv is None:
+            return {}
+        info = kv.info()
+        # Tail migration rewrites block ids in place in the runner's block
+        # tables. This first version handles the plain layout only: one
+        # scheduler block per kernel block and no context parallelism;
+        # otherwise the engine falls back to preempting every tail owner.
+        info["migratable"] = all(
+            not bt.use_hybrid_blocks and bt.dcp_world_size == 1
+            and bt.pcp_world_size == 1
+            for bt in self.model_runner.input_batch.block_table.block_tables)
+        return info
+
+    def kv_tail_map(self, n_blocks: int) -> int:
+        return self.model_runner.elastic_kv.map_tail(n_blocks)
+
+    def kv_tail_unmap(self, n_blocks: int, moves=(), block_ids=None) -> int:
+        kv = self.model_runner.elastic_kv
+        limit = kv.base_blocks + kv.mapped_tail_blocks - n_blocks
+        if moves:
+            self._migrate_tail_blocks(moves, limit)
+        # Rows of the runner's block-table buffers that belonged to preempted
+        # or finished requests still hold the ids of the tail blocks about to
+        # vanish. Upstream tolerates stale ids because every id below
+        # num_blocks is backed; here the padded part of a FULL-cudagraph decode
+        # batch can read them. Point them at the null block (0: always mapped,
+        # only ever read through the block table) before unmapping.
+        for bt in self.model_runner.input_batch.block_table.block_tables:
+            if bt.use_hybrid_blocks:
+                limit_k = limit * bt.blocks_per_kv_block
+            else:
+                limit_k = limit
+            gpu = bt.block_table.gpu
+            gpu.masked_fill_(gpu >= limit_k, 0)
+            np_bt = bt.block_table.np
+            np_bt[np_bt >= limit_k] = 0
+        if block_ids is not None:
+            self._check_block_tables(block_ids, limit)
+        return kv.unmap_tail(n_blocks)
+
+    def _migrate_tail_blocks(self, moves, limit: int) -> None:
+        """Apply the scheduler's (src, dst) block moves: copy the KV data
+        while the tail is still mapped, then rewrite every runner-side copy
+        of the block ids: the persistent block tables (the numpy/CPU mirror
+        is what commit_block_table uploads each step, the GPU copy is what
+        padded cudagraph rows read meanwhile) and the cached per-request
+        lists that rebuild a row when a request re-enters the batch."""
+        kv = self.model_runner.elastic_kv
+        src = [int(s) for s, _ in moves]
+        dst = [int(d) for _, d in moves]
+        assert all(s >= limit > d > 0 for s, d in zip(src, dst)), (limit, moves)
+        kv.copy_blocks(src, dst)
+        lut_np = np.arange(kv.base_blocks + kv.cap_blocks, dtype=np.int32)
+        lut_np[src] = dst
+        lut_gpu = torch.from_numpy(lut_np).to(self.device)
+        for bt in self.model_runner.input_batch.block_table.block_tables:
+            np_bt = bt.block_table.np
+            np_bt[...] = lut_np[np_bt]
+            gpu = bt.block_table.gpu
+            gpu.copy_(lut_gpu[gpu.long()])
+        remap = dict(zip(src, dst))
+        for state in self.model_runner.requests.values():
+            for ids in state.block_ids:
+                for i, b in enumerate(ids):
+                    if b in remap:
+                        ids[i] = remap[b]
+
+    def _check_block_tables(self, block_ids: dict, limit: int) -> None:
+        """Invariant check after a tail shrink. For every request the
+        scheduler still runs, the runner's cached block list and its row in
+        the persistent block table must equal the scheduler's list (a
+        scheduler-side null block, id 0, matches anything: sliding-window
+        managers null out-of-window blocks the runner keeps), and no live
+        row may reference a dropped id. A mismatch means a decode would read
+        another request's KV, so it raises instead of logging."""
+        runner = self.model_runner
+        ib = runner.input_batch
+        bts = ib.block_table.block_tables
+        bad: list[str] = []
+
+        def same(expect, got) -> bool:
+            return len(expect) == len(got) and all(
+                e == 0 or e == g for e, g in zip(expect, got))
+
+        for req_id, expect in block_ids.items():
+            state = runner.requests.get(req_id)
+            if state is None:
+                # Only when the runner lags the scheduler (async scheduling):
+                # nothing to compare yet.
+                continue
+            for gid, (exp, got) in enumerate(zip(expect, state.block_ids)):
+                if not same(exp, got):
+                    bad.append(f"{req_id} group{gid} cached state "
+                               f"{list(got[:8])}.. != scheduler {list(exp[:8])}..")
+            row = ib.req_id_to_index.get(req_id)
+            if row is None:
+                continue
+            for gid, bt in enumerate(bts):
+                n = int(bt.num_blocks_per_row[row])
+                got = bt.block_table.np[row, :n].tolist()
+                if not same(expect[gid], got):
+                    bad.append(f"{req_id} group{gid} block-table row {row} "
+                               f"{got[:8]}.. != scheduler {list(expect[gid][:8])}..")
+        for gid, bt in enumerate(bts):
+            live = bt.block_table.np[:ib.num_reqs]
+            if live.size and int(live.max()) >= limit:
+                bad.append(f"group{gid} live block-table rows reference ids >= {limit}")
+        if bad:
+            raise RuntimeError(
+                "XMIX_MEM_TOGGLE: block tables disagree with the scheduler "
+                f"after the tail shrink ({len(bad)} problems): "
+                + "; ".join(bad[:10]))
 
     def compile_or_warm_up_model(self) -> None:
         # warm up sizes that are not in cudagraph capture sizes,
@@ -548,6 +756,9 @@ class Worker(WorkerBase):
             assert tensor_dict is not None
             intermediate_tensors = IntermediateTensors(tensor_dict)
 
+        if self.model_runner.elastic_kv is not None:
+            self._debug_scan_tail_refs(scheduler_output, "pre")
+
         with self.annotate_profile(scheduler_output):
             output = self.model_runner.execute_model(
                 scheduler_output, intermediate_tensors
@@ -600,6 +811,147 @@ class Worker(WorkerBase):
 
     def pin_lora(self, lora_id: int) -> bool:
         return self.model_runner.pin_lora(lora_id)
+
+    def get_app_names(self) -> list[str]:
+        """xMIx: the app names a request may put in vllm_xargs.apps. Fetched
+        once by the API server (collective_rpc) for request validation."""
+        from vllm.activations_extractor.toggle_registry import app_names
+        return app_names()
+
+    def get_write_app_aliases(self) -> dict[str, list[str]]:
+        """xMIx: app_key -> toggle aliases for every write app. Fetched once
+        by EngineCore so the prefix-cache key can follow global toggles."""
+        from vllm.activations_extractor.toggle_registry import write_app_aliases
+        return write_app_aliases()
+
+    def set_kernel_toggle(
+        self, kernel_name: str, action: bool, layer: int
+    ) -> bool:
+        """Toggle a planted app kernel on every execution path.
+
+        Eager path (runtime mode NONE): flips the registry gate consulted by
+        vllm::app_hook on every non-replay forward (global per app; the layer
+        arg does not apply there). Graph paths: records a pending node toggle
+        on every CUDAGraphWrapper - the FULL full-model one and each PIECEWISE
+        subgraph one - applied on that wrapper's next replay. Inside piecewise
+        subgraphs the "att"-based layer counter never advances, so per-layer
+        requests are only meaningful with layer == -1 there.
+        """
+        from vllm.activations_extractor.toggle_registry import (
+            resolve_kernel_names, set_enabled)
+        from vllm.compilation.cuda_graph import iter_cudagraph_wrappers
+
+        if action:
+            # XMIX_MEM_TOGGLE: enabling kernels whose buffers are unmapped
+            # would fault the context; the caller must restore memory first
+            # ("memory": true) or use toggle_app_memory.
+            from vllm.activations_extractor import app_memory
+            try:
+                key = app_memory.resolve_app_key(kernel_name)
+            except KeyError:
+                key = None
+            if key is not None and app_memory.is_released(key):
+                raise RuntimeError(
+                    f"app {key!r} has its memory released; enable it with "
+                    "\"memory\": true instead of a kernel-only toggle")
+
+        eager_matched = set_enabled(kernel_name, action)
+        # App-name requests resolve to the app's kernel aliases so graph-path
+        # node disabling covers the same kernels the eager gate skips; unknown
+        # names pass through raw.
+        names = resolve_kernel_names(kernel_name)
+        for wrapper in iter_cudagraph_wrappers():
+            for name in names:
+                wrapper.set_pending_kernel_toggle(name, action, layer)
+        # xmix attention.scores 'fa' backend: the FA2 kernel's in-kernel scan is
+        # not an app node (its buffers are baked into the FA launch), so flip its
+        # device-side gate too when the request names the scores app itself
+        # ("xmix_scores" = all layers, "xmix_scores_l<idx>" = that layer). The
+        # recorder/stats consumers ("xmix_scores_rec*") do not match on purpose.
+        import re
+
+        scores = getattr(self.model_runner, "attn_scores", None)
+        m = re.fullmatch(r"xmix_scores(?:_l(\d+))?", kernel_name)
+        if scores is not None and m is not None:
+            scores.set_enabled(int(m.group(1)) if m.group(1) is not None else layer, action)
+        # False when no registered app matched: a typo'd app name must fail
+        # loudly at the caller (e.g. run_output_comparison's results check),
+        # not silently no-op. Raw kernel-name requests match via the aliases.
+        return eager_matched
+
+    def toggle_app_memory(self, app_key: str, enabled: bool) -> dict:
+        """XMIX_MEM_TOGGLE: kernel toggle + release/restore of the app's cuMem
+        segments, in the only safe order.
+
+        disable: kernels off (eager gate now, graph nodes before each entry's
+        next replay) -> device sync -> unmap + release pages (weights backed
+        up to pinned host). enable: map + restore -> sync -> kernels on.
+        Returns {"rank", "app_key", "bytes"} where bytes is what this call
+        released/restored (0 if already in that state).
+        """
+        from vllm.activations_extractor import app_memory
+        from vllm.distributed import get_tensor_model_parallel_rank
+
+        assert app_memory.enabled(), "XMIX_MEM_TOGGLE is not set"
+        key = app_memory.resolve_app_key(app_key)
+        if not enabled:
+            self.set_kernel_toggle(key, False, -1)
+            torch.cuda.synchronize()
+            nbytes = app_memory.release(key)
+        else:
+            nbytes = app_memory.restore(key)
+            torch.cuda.synchronize()
+            self.set_kernel_toggle(key, True, -1)
+        return {"rank": get_tensor_model_parallel_rank(), "app_key": key,
+                "bytes": nbytes}
+
+    def dump_probe_buffers(
+        self, n_tokens: int, path: str, names: list[str] | None = None
+    ) -> dict:
+        """Debug aid (XMIX_PROBE_DUMP=1, POST /v1/probe_dump): save read
+        probes' buffers - rows [0, n_tokens) of ``output`` plus ``heads_seen`` -
+        to ``<path>.rank<tp_rank>.pt``. ``names`` defaults to every
+        HeadMeanProbe on the model runner. Returns the filename and each
+        probe's distinct heads_seen values for a quick check. Read-only: the
+        buffers are copied, never modified.
+        """
+        from vllm.activations_extractor.attn_scores import AttnScoresRecorder
+        from vllm.activations_extractor.read_activations import HeadMeanProbe
+        from vllm.distributed import get_tensor_model_parallel_rank
+
+        rank = get_tensor_model_parallel_rank()
+        # attention.scores 'fa' backend: a dump must not silently miss entries.
+        scores = getattr(self.model_runner, "attn_scores", None)
+        if scores is not None:
+            scores.check_overflow()
+        if names is None:
+            # HeadMeanProbe, plus any app exposing dump_probe(n) (e.g. the
+            # dominance export), which packages its own buffers.
+            names = [
+                n for n, v in vars(self.model_runner).items()
+                if isinstance(v, (HeadMeanProbe, AttnScoresRecorder)) or hasattr(v, "dump_probe")
+            ]
+        dump: dict = {"tp_rank": rank, "n_tokens": n_tokens}
+        heads_seen: dict[str, list[int]] = {}
+        for name in names:
+            probe = getattr(self.model_runner, name, None)
+            if probe is None:
+                continue
+            if isinstance(probe, AttnScoresRecorder):
+                # attention.scores recorder: n_tokens = positions to keep
+                dump[name] = probe.dump(n_tokens)
+                continue
+            if hasattr(probe, "dump_probe"):
+                dump[name] = probe.dump_probe(n_tokens)
+                continue
+            dump[name] = {
+                "output": probe.output[:, :n_tokens].float().cpu(),
+                "heads_seen": probe.heads_seen.cpu(),
+            }
+            heads_seen[name] = dump[name]["heads_seen"].unique().tolist()
+        out = f"{path}.rank{rank}.pt"
+        torch.save(dump, out)
+        return {"rank": rank, "file": out, "heads_seen": heads_seen}
 
     def check_health(self) -> None:
         # worker will always be healthy as long as it's running.

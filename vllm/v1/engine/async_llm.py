@@ -751,6 +751,11 @@ class AsyncLLM(EngineClient):
     async def reset_prefix_cache(self) -> None:
         await self.engine_core.reset_prefix_cache_async()
 
+    async def set_app_memory(self, app_key: str, enabled: bool) -> dict:
+        """XMIX_MEM_TOGGLE: toggle an app's kernels and memory (see
+        EngineCore.set_app_memory)."""
+        return await self.engine_core.set_app_memory_async(app_key, enabled)
+
     async def sleep(self, level: int = 1) -> None:
         await self.reset_prefix_cache()
         await self.engine_core.sleep_async(level)

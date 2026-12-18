@@ -1,0 +1,62 @@
+# model: llama
+
+# Two SAE readers, one per layer (layers 0-1), for the memory-toggle
+# benchmark. Same as sae_multi.xmix, on fewer layers.
+#
+# Same op as sae.xmix (see the comments there for what the kernel does);
+# this file exists to hold enough app memory that releasing it visibly
+# changes the KV budget. Each instance is ~1.3 GiB reclaimable under
+# `vllm serve` (W_enc + W_dec 1 GiB fp16 at d_sae=65536, plus a
+# max_num_tokens x d_sae fp16 feature buffer), so two of them are ~2.6 GiB
+# per rank. That memory is charged against --gpu-memory-utilization, so the
+# server needs roughly --gpu-memory-utilization 0.23 (A100 80 GB) to start with both resident.
+#
+# SAE weights are layer-specific, which is why the construction is spelled
+# out twice instead of a loop: the compiler resolves the class of each
+# `self.sae_<L>` from its own assignment, and every instance is its own
+# toggleable app (app_key = attribute name) with its own cuMem pool, so
+# POST /v1/custom_kernel_disable {"kernel_name": "sae_1", "memory": true}
+# releases exactly one of them.
+#
+# The stub weights are random (seed = layer) and only exercise the plumbing;
+# swap build_stub_sae for load_sae to run real checkpoints.
+
+from vllm.activations_extractor.sparse_autoencoder import SparseAutoEncoder
+from vllm.activations_extractor.sae_loader import build_stub_sae
+
+# --- layer 0 ---------------------------------------------------------------
+self.sae_weights_0 = build_stub_sae(
+    d_model=self.model_config.hidden_size,
+    d_sae=65536,
+    activation="relu",
+    seed=0)
+with app_memory_pool("sae_0"):
+    self.sae_0 = SparseAutoEncoder(
+        d_model=self.model_config.hidden_size,
+        d_sae=65536,
+        max_tokens=self.max_num_tokens,
+        activation="relu",
+        dtype=self.model_config.dtype,
+        device=self.device)
+self.sae_0.load_weights(*self.sae_weights_0.tensors)
+del self.sae_weights_0
+
+# --- layer 1 ---------------------------------------------------------------
+self.sae_weights_1 = build_stub_sae(
+    d_model=self.model_config.hidden_size,
+    d_sae=65536,
+    activation="relu",
+    seed=1)
+with app_memory_pool("sae_1"):
+    self.sae_1 = SparseAutoEncoder(
+        d_model=self.model_config.hidden_size,
+        d_sae=65536,
+        max_tokens=self.max_num_tokens,
+        activation="relu",
+        dtype=self.model_config.dtype,
+        device=self.device)
+self.sae_1.load_weights(*self.sae_weights_1.tensors)
+del self.sae_weights_1
+
+m.read(self.sae_0.run).layer([0]).submodule("mlp.post")
+m.read(self.sae_1.run).layer([1]).submodule("mlp.post")

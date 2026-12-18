@@ -394,6 +394,82 @@ class BlockPool:
 
         return True
 
+    def grow_tail(self, num_blocks: int) -> None:
+        """XMIX_MEM_TOGGLE: append block ids [num_gpu_blocks, +num_blocks) to
+        the pool. The worker has already mapped their physical memory."""
+        start = self.num_gpu_blocks
+        new = [KVCacheBlock(idx) for idx in range(start, start + num_blocks)]
+        self.blocks.extend(new)
+        self.free_block_queue.append_n(new)
+        self.num_gpu_blocks += num_blocks
+
+    def shrink_tail(self, num_blocks: int) -> None:
+        """XMIX_MEM_TOGGLE: drop the last `num_blocks` block ids. Every one of
+        them must be free (ref_cnt == 0): the scheduler preempts their owners
+        first. Cached tail blocks are evicted from the prefix cache."""
+        cut = self.num_gpu_blocks - num_blocks
+        assert cut >= 1, (self.num_gpu_blocks, num_blocks)
+        for block in self.blocks[cut:]:
+            assert block.ref_cnt == 0 and not block.is_null, (
+                f"tail block {block.block_id} still referenced")
+            # Every free non-null block is linked in the free queue; remove()
+            # raises if it is not, which is the failure mode we want.
+            self.free_block_queue.remove(block)
+            self._maybe_evict_cached_block(block)
+        del self.blocks[cut:]
+        self.num_gpu_blocks = cut
+
+    def count_tail_in_use(self, cut: int) -> int:
+        """XMIX_MEM_TOGGLE: blocks with id >= cut some request still holds."""
+        return sum(1 for b in self.blocks[cut:] if b.ref_cnt > 0)
+
+    def count_free_below(self, cut: int) -> int:
+        """XMIX_MEM_TOGGLE: allocatable blocks with id < cut (the null block
+        at id 0 is not one)."""
+        return sum(1 for b in self.blocks[1:cut] if b.ref_cnt == 0)
+
+    def migrate_tail_blocks(self, cut: int) -> dict[int, KVCacheBlock]:
+        """XMIX_MEM_TOGGLE: re-home every in-use block with id >= cut into a
+        free block with id < cut. The destination takes over the source's
+        ref count and cached hash; the source ends up free, so shrink_tail
+        can drop it. Destinations come from the head of the free queue, the
+        same LRU order get_new_blocks uses, so this evicts exactly what
+        allocation would have evicted next. The caller rewrites the requests'
+        block lists and has the workers copy the KV data; the ids returned
+        here are the contract between the two. Returns {src_id: dst_block}."""
+        srcs = [b for b in self.blocks[cut:] if b.ref_cnt > 0]
+        if not srcs:
+            return {}
+        dsts: list[KVCacheBlock] = []
+        for b in self.free_block_queue.get_all_free_blocks():
+            if len(dsts) == len(srcs):
+                break
+            if b.block_id < cut:
+                dsts.append(b)
+        assert len(dsts) == len(srcs), (
+            f"XMIX_MEM_TOGGLE: {len(srcs)} tail blocks in use but only "
+            f"{len(dsts)} free base blocks; the scheduler must preempt first")
+        moves: dict[int, KVCacheBlock] = {}
+        for src, dst in zip(srcs, dsts):
+            self.free_block_queue.remove(dst)
+            self._maybe_evict_cached_block(dst)
+            if dst.block_hash is not None:
+                # Hash without a cache entry (duplicate-key corner case):
+                # drop it, the block is being overwritten.
+                dst.reset_hash()
+            assert dst.ref_cnt == 0 and not dst.is_null
+            dst.ref_cnt, src.ref_cnt = src.ref_cnt, 0
+            block_hash = src.block_hash
+            if block_hash is not None:
+                cached = self.cached_block_hash_to_block.pop(block_hash, src.block_id)
+                src.reset_hash()
+                if cached is not None:
+                    dst.block_hash = block_hash
+                    self.cached_block_hash_to_block.insert(block_hash, dst)
+            self.free_block_queue.append(src)
+            moves[src.block_id] = dst
+        return moves
+
     def get_num_free_blocks(self) -> int:
         """Get the number of free blocks in the pool.
 

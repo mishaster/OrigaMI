@@ -29,12 +29,33 @@ from vllm.utils.torch_utils import weak_ref_tensors
 #import vllm.activations_extractor.cond_kernels as cond_kernels
 
 logger = init_logger(__name__)
-misha_switch =0
+xmix_switch =0
 #do_node_enabled_toggling = 1
 do_node_enabled_toggling = 0
 add_identical_node = 0
 add_cond_node = 0
 graph_instantiated = 0
+
+# Debug/bisect knobs for the kernel-toggle path (read once at import):
+#   XMIX_TOGGLE_GRAPH_EDITS=0   skip ALL graph-exec node edits (eager gate
+#                                only) - isolates whether editing execs is
+#                                what wedges the GPU.
+#   XMIX_TOGGLE_DEBUG=1         print BEGIN/sync/END around every per-entry
+#                                application so the wedge point is visible.
+# Provenance-path knobs (XMIX_TOGGLE_PROVENANCE=full|kernels|off,
+# XMIX_PROVENANCE_APPS, XMIX_PROVENANCE_DUMP) live in toggle_registry.
+_TOGGLE_GRAPH_EDITS = os.environ.get("XMIX_TOGGLE_GRAPH_EDITS", "1") == "1"
+_TOGGLE_DEBUG = os.environ.get("XMIX_TOGGLE_DEBUG", "0") == "1"
+
+# Every CUDAGraphWrapper registers itself here on construction: the FULL
+# full-model wrapper plus one PIECEWISE wrapper per compiled subgraph.
+# Lets set_kernel_toggle reach nodes captured in piecewise graphs, which are
+# not reachable through model_runner.model.
+_ALL_CUDAGRAPH_WRAPPERS: list["CUDAGraphWrapper"] = []
+
+
+def iter_cudagraph_wrappers() -> list["CUDAGraphWrapper"]:
+    return list(_ALL_CUDAGRAPH_WRAPPERS)
 
 @dataclasses.dataclass
 class CUDAGraphEntry:
@@ -111,6 +132,15 @@ class CUDAGraphWrapper:
         # cudagraphs for.
         self.concrete_cudagraph_entries: dict[BatchDescriptor, CUDAGraphEntry] = {}
         self.toggled_cudagraph : dict[BatchDescriptor, bool] = {}
+        # Desired kernel toggles requested out-of-band (e.g. via an API route).
+        # Keyed by kernel name -> (action, layer); applied on the next replay.
+        # action: True = node enabled, False = node disabled.
+        # layer: -1 = all matching layers.
+        self.pending_kernel_toggles: dict[str, tuple[bool, int]] = {}
+        # Track every wrapper (the FULL one and each PIECEWISE subgraph one)
+        # so kernel toggles can be fanned out to all captured graphs, not just
+        # the full-model wrapper reachable via model_runner.model.
+        _ALL_CUDAGRAPH_WRAPPERS.append(self)
 
     def __getattr__(self, key: str):
         # allow accessing the attributes of the runnable.
@@ -126,7 +156,7 @@ class CUDAGraphWrapper:
         batch_descriptor = forward_context.batch_descriptor
         cudagraph_runtime_mode = forward_context.cudagraph_runtime_mode
 
-        print("Misha Debug entered cudagraph_add_conditional_node!!!")
+        #print("xMIx Debug entered cudagraph_add_conditional_node!!!")
         if (
             cudagraph_runtime_mode == CUDAGraphMode.NONE
             or cudagraph_runtime_mode != self.runtime_mode
@@ -148,7 +178,7 @@ class CUDAGraphWrapper:
         entry = self.concrete_cudagraph_entries[batch_descriptor]
 
         if entry.cudagraph is None:
-            print("Misha Debug: cudagraph entry doesn't exist yet! - exiting")
+            print("xMIx Debug: cudagraph entry doesn't exist yet! - exiting")
         else:
             raw_graph = entry.cudagraph.raw_cuda_graph()
             cu_graph_template = cuda.CUgraph(raw_graph)
@@ -193,25 +223,25 @@ class CUDAGraphWrapper:
                                 # If it's cuda-python or similar that casts to int:
                                 ptr_value = int(cond_handle)
                             
-                            print(f"Misha Debug- CUDA Handle Pointer Value: {ptr_value:#x}")
+                            print(f"xMIx Debug- CUDA Handle Pointer Value: {ptr_value:#x}")
                             # 2. The address of the Python object in Host (CPU) memory
                             # (This is just where Python stores the wrapper, the GPU cannot read this)
-                            print(f"Misha Debug- Python Object Host Address: {id(cond_handle):#x}")
+                            print(f"xMIx Debug- Python Object Host Address: {id(cond_handle):#x}")
 
                             handle_val = ctypes.cast(cond_handle, ctypes.c_void_p).value
-                            print(f"Misha debug: Handle Value (Hex): {handle_val:#x}")
+                            print(f"xMIx debug: Handle Value (Hex): {handle_val:#x}")
                             """ 
-                            # Misha - New code addition, adding compiled cuda code on the fly
+                            # xMIx - New code addition, adding compiled cuda code on the fly
                             # for the conditional node cudaGraphSetConditional API call
                             # Pack args for: set_cond_kernel(cudaGraphConditionalHandle handle, const int* n_valid)
                             # Both are 64-bit values when passed to the kernel
                             err, module = cuda.cuModuleLoad(b"set_cond.cubin")
                             # Add this check right here:
                             if err != 0: # or cu_wrapper.CUresult.CUDA_SUCCESS depending on your bindings
-                                print(f"Misha Debug - line 207- FATAL: cuModuleLoad failed with error code: {err}")
+                                print(f"xMIx Debug - line 207- FATAL: cuModuleLoad failed with error code: {err}")
                             err, func = cuda.cuModuleGetFunction(module, b"set_cond_kernel")
                             if err != 0:
-                                print(f"Misha Debug - line 210- FATAL: cuModuleGetFunction failed: {err}")
+                                print(f"xMIx Debug - line 210- FATAL: cuModuleGetFunction failed: {err}")
 
                             handle_arg  = ctypes.c_uint64(int(cond_handle))
                             input_buffer_arg = ctypes.c_uint64(input_conditional_buffer.data_ptr())  # SteeringVectorAdder.n_valid_buf
@@ -235,7 +265,7 @@ class CUDAGraphWrapper:
 
                             # Add NVRTC node after the found node (which already ran EOL detection)
                             err, set_cond_node = cuda.cuGraphAddKernelNode(cu_graph_template, [node], 1, set_cond_params)
-                            print(f"Misha Debug - line 245 - after first cuGraphAddKernelNode err:{err}")
+                            #print(f"xMIx Debug - line 245 - after first cuGraphAddKernelNode err:{err}")
                             # Add conditional node depending on the NVRTC node
                             cond_node_params = cuda.CUgraphNodeParams()
                             cond_node_params.type                  = cuda.CUgraphNodeType.CU_GRAPH_NODE_TYPE_CONDITIONAL
@@ -244,10 +274,10 @@ class CUDAGraphWrapper:
                             cond_node_params.conditional.size      = 1
                             cond_node_params.conditional.ctx       = context
                             err, cond_node = cuda.cuGraphAddNode(cu_graph_template, [set_cond_node], None, 1, cond_node_params)
-                            print(f"Misha Debug - line 254 - after second cuGraphAddKernelNode err:{err}")
+                            #print(f"xMIx Debug - line 254 - after second cuGraphAddKernelNode err:{err}")
                             err,params = cuda.cuGraphKernelNodeGetParams(node )
                             err, added_node = cuda.cuGraphAddKernelNode(cu_graph_template, [cond_node], 1,params) 
-                            # Misha - End of new code
+                            # xMIx - End of new code
 
                             #err = cuda.cuGraphKernelNodeSetParams(node, params)
                                     
@@ -258,11 +288,26 @@ class CUDAGraphWrapper:
                         print("    Kernel Name: [Requires CUDA 12.0+ or cuFuncGetName not found]")
 
 
+    def set_pending_kernel_toggle(
+        self, kernel_name: str, action: bool, layer: int
+    ) -> None:
+        """Record a desired kernel toggle without touching any CUDA graph.
+
+        Safe to call from outside a forward pass (e.g. an RPC thread). The
+        toggle is applied inside ``__call__`` on the next replay of each
+        captured shape, where the graph exec is valid. Resetting
+        ``interventions_applied`` forces re-application for every entry.
+        """
+        #print(f"xMIx debug- Reached set_pending_kernel_toggle in vllm/compilation/cuda_graph.py! with kernel_name:{kernel_name}")
+        self.pending_kernel_toggles[kernel_name] = (action, layer)
+        for entry in self.concrete_cudagraph_entries.values():
+            entry.interventions_applied = False
+
     def cudagraph_intervention_func(self,kernel_name:str,action:bool,layer:int)->None:
         # Should only be called when forward_context and batch_descriptor are defined 
         # i.e. Just before running the model.
-        #print("Misha Debug - entered cudagraph_intervention_func")
-        global misha_switch
+        print("xMIx Debug - entered cudagraph_intervention_func")
+        global xmix_switch
         global graph_instantiated
         layer_counter = 0
         forward_context = get_forward_context()
@@ -293,9 +338,9 @@ class CUDAGraphWrapper:
         #    return
 
         if entry.cudagraph is None:
-            print("Misha Debug: cudagraph entry doesn't exist yet! - exiting")
+            print("xMIx Debug: cudagraph entry doesn't exist yet! - exiting")
         else:
-            #print("Misha Debug - cuda_graph.py - line 117 - misha_func called successsfully")
+            #print("xMIx Debug - cuda_graph.py - line 117 - xmix_func called successsfully")
             # Here we can put logic of node toggling
             if graph_instantiated == 0:
                 return
@@ -308,10 +353,10 @@ class CUDAGraphWrapper:
             cu_graph = cuda.CUgraphExec(raw_graph_exec)
             err,nodes, num_nodes = cuda.cuGraphGetNodes(cu_graph_template )# first call: get count
             err, nodes,num_nodes_2 = cuda.cuGraphGetNodes(cu_graph_template, num_nodes)
-            #if misha_switch == 0: # For debug only - to not print too much
+            #if xmix_switch == 0: # For debug only - to not print too much
             #    return
             #else:
-            #    misha_switch = 0
+            #    xmix_switch = 0
             for node in nodes:
                 err,params = cuda.cuGraphKernelNodeGetParams(node)
                 if params != None:
@@ -320,9 +365,11 @@ class CUDAGraphWrapper:
                         name_str = name.decode('utf-8') if isinstance(name, bytes) else str(name)
                         #if get_tensor_model_parallel_rank() == 0: 
                         #    print(f"    Kernel Name: {name_str}")
+                        if xmix_switch == 0:
+                            print(f"    Kernel Name: {name_str}")
                         if kernel_name in name_str and (layer_counter == layer or layer == -1):
-                            #print(f"Misha Debug - found my custom node")
-                            #print(f"Misha Debug - kernel_name:{name_str}")
+                            #print(f"xMIx Debug - found my custom node")
+                            #print(f"xMIx Debug - kernel_name:{name_str}")
                             kernelArgs = params.kernelParams
                             #i=0
                             #while i < 100:
@@ -331,17 +378,18 @@ class CUDAGraphWrapper:
                                 #    break
                                 #print(f"arg_num:{i} address:{ptr_at_i:#x}")
                                 #i += 1
-                                #print(f"Misha Debug - cuda_graphs - argument insptection:arg_num:{i} address:{kernelArgs[i]}")
+                                #print(f"xMIx Debug - cuda_graphs - argument insptection:arg_num:{i} address:{kernelArgs[i]}")
                                 #i+=1
                             err = cuda.cuGraphNodeSetEnabled(cu_graph,node,action)
                             if err !=0 :
-                                print(f"Misha Debug- Node disable failed with:err={err}")
+                                print(f"xMIx Debug- Node disable failed with:err={err}")
                         if "att" in name_str:
                             layer_counter +=1
                     except AttributeError:
                         print("    Kernel Name: [Requires CUDA 12.0+ or cuFuncGetName not found]")
+            #xmix_switch = 1
             #if get_tensor_model_parallel_rank() == 0: 
-            #    print(f"Misha Debug - calculated:{layer_counter} layers")
+            #    print(f"xMIx Debug - calculated:{layer_counter} layers")
             
     def unwrap(self) -> Callable:
         # in case we need to access the original runnable.
@@ -351,7 +399,7 @@ class CUDAGraphWrapper:
         global do_node_enabled_toggling
         global add_identical_node
         global add_cond_node
-        global misha_switch
+        global xmix_switch
         global graph_instantiated
         forward_context = get_forward_context()
         batch_descriptor = forward_context.batch_descriptor
@@ -450,7 +498,7 @@ class CUDAGraphWrapper:
                     #print(f"Node handle: {node}") 
                     err,params = cuda.cuGraphKernelNodeGetParams(current_node )
                     if params != None:
-                        #print(f"Misha Debug vllm/compilation/cuda_graph.py:205, params.func:{params.func}")
+                        #print(f"xMIx Debug vllm/compilation/cuda_graph.py:205, params.func:{params.func}")
                         try:
                                 err, name = cuda.cuFuncGetName(params.func)
                                 # The name usually comes back as a bytes object
@@ -459,20 +507,20 @@ class CUDAGraphWrapper:
                                 target_add_scaled = "add_scaled_summed_vectors_kernel"
                                 target_all_reduce ="AllReduce"
                                 #if target_all_reduce in name_str:
-                                #    print(f"Misha Debug - found all_reduce node")
+                                #    print(f"xMIx Debug - found all_reduce node")
                                 if target_add_scaled in name_str:
                                     #node is the node we started from - is the dependancy
                                     err, added_node = cuda.cuGraphAddKernelNode(cu_graph, [current_node], 1,params) 
                                     #if err != 0:
-                                    #    print(f"Misha Debug - line 223 - cuGraphAddKernelNode - err:{err}")
+                                    #    print(f"xMIx Debug - line 223 - cuGraphAddKernelNode - err:{err}")
                                     previous_node = current_node
                                 elif previous_node != None and added_node != None:
                                     err = cuda.cuGraphRemoveDependencies(cu_graph, [previous_node], [current_node], None,1) 
                                     #if err != 0:
-                                    #    print(f"Misha Debug - line 228 - cuGraphRemoveDependencies- err:{err}")
+                                    #    print(f"xMIx Debug - line 228 - cuGraphRemoveDependencies- err:{err}")
                                     err = cuda.cuGraphAddDependencies(cu_graph, [added_node], [current_node], None,1)
                                     #if err != 0:
-                                    #    print(f"Misha Debug - line 231 -cuGraphAddDependencies- err:{err}")
+                                    #    print(f"xMIx Debug - line 231 -cuGraphAddDependencies- err:{err}")
                                     previous_node = current_node 
                                     added_node = None
                                 else:
@@ -541,7 +589,7 @@ class CUDAGraphWrapper:
                             print("    Line 316: Kernel Name: [Requires CUDA 12.0+ or cuFuncGetName not found]")
             """
             err, from_nodes, to_nodes,edge_data,num_edges = cuda.cuGraphGetEdges(cu_graph)
-            print(f"Misha Debug - line 208 - num_edges:{num_edges}")
+            print(f"xMIx Debug - line 208 - num_edges:{num_edges}")
             if num_edges > 0 and (from_nodes == None or to_nodes == None):
                 err, from_nodes, to_nodes,edge_data,num_edges = cuda.cuGraphGetEdges(cu_graph, num_edges)
                 for f, t in zip(from_nodes, to_nodes):
@@ -566,8 +614,96 @@ class CUDAGraphWrapper:
                 f"got {new_input_addresses}"
             )
 
+        # Apply kernel toggles requested via set_pending_kernel_toggle BEFORE replay
+        # so the change takes effect on this forward. With keep_graph=True the exec
+        # is created lazily on first replay, so force instantiate() (runs no kernels)
+        # when it isn't ready yet. interventions_applied guards against re-applying
+        # every replay; set_pending_kernel_toggle resets it so a new request re-applies.
+        if (self.pending_kernel_toggles and not entry.interventions_applied
+                and _TOGGLE_GRAPH_EDITS):
+            if _TOGGLE_DEBUG:
+                print(f"[toggle-debug rank{get_tensor_model_parallel_rank()}] "
+                      f"apply BEGIN mode={self.runtime_mode.name} "
+                      f"desc={batch_descriptor} sync...", flush=True)
+            # cuGraphNodeSetEnabled on an exec whose previous launch is still
+            # running on the GPU is undefined behavior (silent device wedge
+            # observed under steady-state traffic). Quiesce the replay stream
+            # before editing; runs once per entry per toggle change only.
+            torch.cuda.current_stream().synchronize()
+            if _TOGGLE_DEBUG:
+                print(f"[toggle-debug rank{get_tensor_model_parallel_rank()}] "
+                      f"sync done, editing exec...", flush=True)
+            raw_graph = entry.cudagraph.raw_cuda_graph()
+            cu_graph_template = cuda.CUgraph(raw_graph)
+            try:
+                raw_graph_exec = entry.cudagraph.raw_cuda_graph_exec()
+            except Exception:
+                entry.cudagraph.instantiate()
+                raw_graph_exec = entry.cudagraph.raw_cuda_graph_exec()
+            cu_graph = cuda.CUgraphExec(raw_graph_exec)
+
+            err, nodes, num_nodes = cuda.cuGraphGetNodes(cu_graph_template)
+            err, nodes, num_nodes_2 = cuda.cuGraphGetNodes(cu_graph_template, num_nodes)
+            layer_counter = 0
+            for node in nodes:
+                # Piecewise graphs contain non-kernel nodes (mem alloc/free);
+                # cuGraphKernelNodeGetParams on those yields garbage params.
+                err, ntype = cuda.cuGraphNodeGetType(node)
+                if (int(err) != 0
+                        or ntype != cuda.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL):
+                    continue
+                err, params = cuda.cuGraphKernelNodeGetParams(node)
+                if params != None:
+                    try:
+                        err, name = cuda.cuFuncGetName(params.func)
+                        name_str = name.decode('utf-8') if isinstance(name, bytes) else str(name)
+                        #if get_tensor_model_parallel_rank() == 0:
+                        #    print(f"    Kernel Name: {name_str}")
+                        for kernel_name, (action, layer) in self.pending_kernel_toggles.items():
+                            if kernel_name in name_str and (layer == -1 or layer_counter == layer):
+                                err = cuda.cuGraphNodeSetEnabled(cu_graph, node, 1 if action else 0)
+                                #if err != 0:
+                                #    print(f"xMIx Debug - pending toggle failed: kernel={name_str} err={err}")
+                                #print(f"xMIx Debug - toggled kernel:{name_str} addressed by:{kernel_name} action:{action}")
+                        if "att" in name_str:
+                            layer_counter += 1
+                    except AttributeError:
+                        print("    Kernel Name: [Requires CUDA 12.0+ or cuFuncGetName not found]")
+            # Provenance-recorded app nodes: every node an app's fn launched at
+            # capture time (cuBLAS/aten included, no name matching involved).
+            # Applied after the name loop so it wins for registered apps.
+            # Mode/app filtering (XMIX_TOGGLE_PROVENANCE / _APPS) lives in
+            # the registry; it returns [] when provenance is off.
+            from vllm.activations_extractor.toggle_registry import (
+                get_graph_node_states)
+            prov_applied = prov_errs = 0
+            for node, enabled, app_key, kname in get_graph_node_states(
+                    raw_graph):
+                err = cuda.cuGraphNodeSetEnabled(cu_graph, node,
+                                                 1 if enabled else 0)
+                if isinstance(err, tuple):
+                    err = err[0]
+                if int(err) != 0:
+                    prov_errs += 1
+                    if _TOGGLE_DEBUG:
+                        print(f"[toggle-debug rank"
+                              f"{get_tensor_model_parallel_rank()}] prov "
+                              f"SetEnabled err={int(err)} app={app_key} "
+                              f"kernel={kname}", flush=True)
+                else:
+                    prov_applied += 1
+            if _TOGGLE_DEBUG and (prov_applied or prov_errs):
+                print(f"[toggle-debug rank{get_tensor_model_parallel_rank()}] "
+                      f"prov applied={prov_applied} errs={prov_errs} "
+                      f"desc={batch_descriptor}", flush=True)
+            entry.interventions_applied = True
+            if _TOGGLE_DEBUG:
+                print(f"[toggle-debug rank{get_tensor_model_parallel_rank()}] "
+                      f"apply END desc={batch_descriptor}", flush=True)
+
         entry.cudagraph.replay()
         graph_instantiated =1
+        #self.cudagraph_intervention_func("xmix",False,-1)
         #if get_tensor_model_parallel_rank() == 0: 
         #    traceback.print_stack()
 
@@ -588,27 +724,32 @@ class CUDAGraphWrapper:
                     try:
                         err, name = cuda.cuFuncGetName(params.func)
                         name_str = name.decode('utf-8') if isinstance(name, bytes) else str(name)
+                        if get_tensor_model_parallel_rank() == 0:
+                            print(f"    Kernel Name: {name_str}")
                         #print(f"    Kernel Name: {name_str}")
                         target_kernel_old = "add_scaled_summed_vectors_kernel"
                         target_kernel_1 = "subtract_projection_kernel"
                         target_kernel_2 = "dot_product_kernel"
-                        if target_kernel_1 in name_str or target_kernel_2 in name_str:
-                            #print(f"Misha Debug - found my custom node")
-                            if misha_switch == 0:
+                        target_kernel_3 = "add_scaled_summed_vectors"
+                        target_kernel_4 = "fused_add_copy__sigmoid"
+                        if (target_kernel_1 in name_str) or (target_kernel_2 in name_str) or (target_kernel_3 in name_str) or (target_kernel_4 in name_str):
+                            #print(f"xMIx Debug - found my custom node")
+                            if xmix_switch == 0:
                                 err = cuda.cuGraphNodeSetEnabled(cu_graph,node,0)
+                                #print(f"xMIx Debug - kernel:{name_str} DISABLED!")
                             else:
                                 err = cuda.cuGraphNodeSetEnabled(cu_graph,node,1)
                             #if err == 0:
-                            #    print("Misha Debug - Disabling custom node succeeded")
+                            #    print("xMIx Debug - Disabling custom node succeeded")
                             #else:
-                            #    print(f"Misha Debug line 373 - disabling kernel code:{err}")
+                            #    print(f"xMIx Debug line 373 - disabling kernel code:{err}")
                     except AttributeError:
                         print("    Kernel Name: [Requires CUDA 12.0+ or cuFuncGetName not found]")
-            entry.interventions_applied = True
-            #if misha_switch == 1:
-            #    misha_switch = 0  
+            #entry.interventions_applied = True
+            #if xmix_switch == 1:
+            #    xmix_switch = 0  
             #else:
-            #    misha_switch =1
+            #    xmix_switch =1
 
 
 

@@ -148,6 +148,7 @@ class TorchCompileWithNoGuardsWrapper:
                 torch._dynamo.eval_frame.remove_from_cache(self.original_code_object())
                 return self._compiled_callable(*args, **kwargs)
             else:
+                # xMIx Debug - here is the place where it dispatches to compiled
                 with self._dispatch_to_compiled_code():
                     return self.forward(*args, **kwargs)
         else:

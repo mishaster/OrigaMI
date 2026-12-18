@@ -2,8 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 """
-Tests for SteeringVectorDotSubtractNormalized and
-fused_subtract_projection_selected_kernel in write_activations.py.
+Tests for SteeringVectorDotSubtractNormalized (dot_product_kernel +
+subtract_projection_kernel via subtract_refusal_projection) in
+write_activations.py.
+
+Current API: the op is constructed with its steering vector and a shared
+``vec_indices`` gate buffer; rows of x are selected by ``vec_indices[row]``
+directly (no token_indices / n_valid indirection), and ``r`` is normalised at
+run time, so ``load_vector`` stores the raw vector.
 
 Run with:
     pytest vllm/activations_extractor/test_steering_dot_subtract.py -v
@@ -27,35 +33,43 @@ def make_subtractor(
     return SteeringVectorDotSubtractNormalized(
         hidden_size=hidden_size,
         max_tokens=max_tokens,
+        # (1, hidden): load_vector asserts the loaded shape matches this.
+        steering_vector=torch.zeros(1, hidden_size, dtype=dtype, device="cuda"),
+        vec_indices=torch.ones(max_tokens, dtype=torch.int32, device="cuda"),
         dtype=dtype,
         device="cuda",
     )
 
 
-def set_active_tokens(
-    sub: SteeringVectorDotSubtractNormalized,
-    indices: list[int],
-) -> None:
-    """Populate token_indices / n_valid_buf (normally done by EOLTokenDetector)."""
-    n = len(indices)
-    sub.token_indices[:n].copy_(
-        torch.tensor(indices, dtype=torch.int32, device="cuda")
-    )
-    sub.n_valid_buf.fill_(n)
+def set_vec_indices(sub: SteeringVectorDotSubtractNormalized,
+                    vi: torch.Tensor) -> None:
+    """Per-row gate: vec_indices[row] != 0 steers row `row` of x."""
+    sub.vec_indices.copy_(vi)
+
+
+_UNUSED_N = None
+
+
+def run(sub: SteeringVectorDotSubtractNormalized, x: torch.Tensor) -> torch.Tensor:
+    """run(x, r, steered_tokens_num): the trailing runner args are ignored by
+    the active path, which reads self.r and self.vec_indices."""
+    global _UNUSED_N
+    if _UNUSED_N is None:
+        _UNUSED_N = torch.zeros(1, dtype=torch.int32, device="cuda")
+    return sub.run(x, sub.r, _UNUSED_N)
 
 
 def reference_subtract_projection(
     x:             torch.Tensor,   # (n_rows, hidden_size)
     r_raw:         torch.Tensor,   # (1, hidden_size) — unnormalised
-    token_indices: list[int],
     vec_indices:   torch.Tensor,   # (n_rows,) int32
 ) -> torch.Tensor:
-    """Pure PyTorch reference: normalise r, then subtract projection per token."""
+    """Pure PyTorch reference: normalise r, then subtract projection per gated row."""
     x      = x.clone().float()
     r_norm = r_raw.float().flatten()
     r_norm = r_norm / r_norm.norm()
 
-    for row in token_indices:
+    for row in range(x.shape[0]):
         if vec_indices[row].item() == 0:
             continue
         dot    = (x[row] * r_norm).sum()
@@ -83,13 +97,11 @@ class TestKernelCorrectness:
         x     = torch.randn(n_tokens, hidden_size, device="cuda", dtype=torch.float32)
 
         sub.load_vector(r_raw)
-        # Enable all tokens
         vi = torch.ones(n_tokens, dtype=torch.int32, device="cuda")
-        sub.load_vec_indices(vi)
-        set_active_tokens(sub, list(range(n_tokens)))
+        set_vec_indices(sub, vi)
 
-        x_ref = reference_subtract_projection(x, r_raw, list(range(n_tokens)), vi)
-        sub.run(x)
+        x_ref = reference_subtract_projection(x, r_raw, vi)
+        run(sub, x)
 
         torch.testing.assert_close(x.float(), x_ref.float(), atol=1e-4, rtol=1e-4,
             msg=f"Mismatch for n_tokens={n_tokens}, hidden={hidden_size}")
@@ -103,9 +115,7 @@ class TestKernelCorrectness:
         x     = torch.randn(n_tok, hidden, device="cuda", dtype=torch.float32)
 
         sub.load_vector(r_raw)
-        sub.load_vec_indices(torch.ones(n_tok, dtype=torch.int32, device="cuda"))
-        set_active_tokens(sub, list(range(n_tok)))
-        sub.run(x)
+        run(sub, x)
 
         r_norm = (r_raw / r_raw.norm()).flatten()
         residual_dots = (x.float() @ r_norm).abs()
@@ -122,9 +132,7 @@ class TestKernelCorrectness:
         norms_before = x.norm(dim=-1).clone()
 
         sub.load_vector(r_raw)
-        sub.load_vec_indices(torch.ones(n_tok, dtype=torch.int32, device="cuda"))
-        set_active_tokens(sub, list(range(n_tok)))
-        sub.run(x)
+        run(sub, x)
 
         norms_after = x.norm(dim=-1)
         assert (norms_after <= norms_before + 1e-5).all(), \
@@ -136,7 +144,7 @@ class TestKernelCorrectness:
 class TestNormalisation:
 
     def test_unnormalised_r_gives_same_result_as_normalised(self):
-        """load_vector must normalise r; passing 2*r should give the same result as r."""
+        """r is normalised at run time; passing 2*r must give the same result as r."""
         hidden, n_tok = 64, 4
         torch.manual_seed(1)
 
@@ -144,35 +152,31 @@ class TestNormalisation:
         r_unit = r_unit / r_unit.norm()
         x_orig = torch.randn(n_tok, hidden, device="cuda", dtype=torch.float32)
 
-        vi = torch.ones(n_tok, dtype=torch.int32, device="cuda")
-
         # Run with unit r
         sub_a = make_subtractor(hidden_size=hidden, max_tokens=n_tok)
         sub_a.load_vector(r_unit.clone())
-        sub_a.load_vec_indices(vi)
-        set_active_tokens(sub_a, list(range(n_tok)))
         x_a = x_orig.clone()
-        sub_a.run(x_a)
+        run(sub_a, x_a)
 
-        # Run with 2 * r — load_vector must normalise it to the same unit vector
+        # Run with 2 * r — the run-time normalisation must cancel the scale
         sub_b = make_subtractor(hidden_size=hidden, max_tokens=n_tok)
         sub_b.load_vector(r_unit.clone() * 2.0)
-        sub_b.load_vec_indices(vi)
-        set_active_tokens(sub_b, list(range(n_tok)))
         x_b = x_orig.clone()
-        sub_b.run(x_b)
+        run(sub_b, x_b)
 
         torch.testing.assert_close(x_a, x_b, atol=1e-5, rtol=1e-5,
-            msg="load_vector does not normalise r: scaling r changed the result")
+            msg="scaling r changed the result: run-time normalisation is broken")
 
-    def test_stored_r_is_unit_norm(self):
-        """After load_vector, self.r must have norm ≈ 1."""
+    def test_load_vector_stores_raw_vector(self):
+        """load_vector stores r as given (normalisation happens at run time),
+        and never changes the parameter's address (CUDA-graph stability)."""
         hidden = 64
         sub = make_subtractor(hidden_size=hidden, max_tokens=4)
+        addr_before = sub.r.data_ptr()
         r_raw = torch.randn(1, hidden, device="cuda", dtype=torch.float32) * 5.0
         sub.load_vector(r_raw)
-        assert abs(sub.r.norm().item() - 1.0) < 1e-5, \
-            f"Stored r has norm {sub.r.norm().item():.6f}, expected 1.0"
+        assert sub.r.data_ptr() == addr_before, "load_vector reallocated r"
+        torch.testing.assert_close(sub.r, r_raw, atol=0, rtol=0)
 
 
 # ── vec_indices gating ────────────────────────────────────────────────────────
@@ -185,12 +189,11 @@ class TestVecIndicesGating:
         sub = make_subtractor(hidden_size=hidden, max_tokens=n_tok)
 
         sub.load_vector(torch.randn(1, hidden, device="cuda", dtype=torch.float32))
-        sub.load_vec_indices(torch.zeros(n_tok, dtype=torch.int32, device="cuda"))
-        set_active_tokens(sub, list(range(n_tok)))
+        set_vec_indices(sub, torch.zeros(n_tok, dtype=torch.int32, device="cuda"))
 
         x        = torch.randn(n_tok, hidden, device="cuda", dtype=torch.float32)
         x_before = x.clone()
-        sub.run(x)
+        run(sub, x)
 
         torch.testing.assert_close(x, x_before,
             msg="Tokens with vec_indices=0 must not be modified")
@@ -205,9 +208,8 @@ class TestVecIndicesGating:
         x_before = x.clone()
 
         sub.load_vector(r_raw)
-        sub.load_vec_indices(torch.ones(n_tok, dtype=torch.int32, device="cuda"))
-        set_active_tokens(sub, list(range(n_tok)))
-        sub.run(x)
+        set_vec_indices(sub, torch.ones(n_tok, dtype=torch.int32, device="cuda"))
+        run(sub, x)
 
         assert not torch.allclose(x, x_before), \
             "Tokens with vec_indices=1 were not modified"
@@ -224,13 +226,12 @@ class TestVecIndicesGating:
         skip_rows  = [1, 3, 5]
 
         sub.load_vector(r_raw)
-        sub.load_vec_indices(vi)
-        set_active_tokens(sub, list(range(n_tok)))
+        set_vec_indices(sub, vi)
 
         x        = torch.randn(n_tok, hidden, device="cuda", dtype=torch.float32)
         x_before = x.clone()
-        x_ref    = reference_subtract_projection(x, r_raw, list(range(n_tok)), vi)
-        sub.run(x)
+        x_ref    = reference_subtract_projection(x, r_raw, vi)
+        run(sub, x)
 
         for row in skip_rows:
             torch.testing.assert_close(x[row], x_before[row],
@@ -253,10 +254,9 @@ class TestVecIndicesGating:
             vi  = torch.full((n_tok,), flag_value, dtype=torch.int32, device="cuda")
             sub = make_subtractor(hidden_size=hidden, max_tokens=n_tok)
             sub.load_vector(r_raw.clone())
-            sub.load_vec_indices(vi)
-            set_active_tokens(sub, list(range(n_tok)))
+            set_vec_indices(sub, vi)
             x = x_orig.clone()
-            sub.run(x)
+            run(sub, x)
             results.append(x.clone())
 
         torch.testing.assert_close(results[0], results[1], atol=1e-5, rtol=1e-5)

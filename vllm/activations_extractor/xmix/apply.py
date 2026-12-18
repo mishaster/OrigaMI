@@ -26,6 +26,9 @@ the only lasting change to vLLM is the (harmless) anchor comments.
 Multiple synth files can be applied at once; their blocks stack at each shared
 anchor in the order listed (additively — already-applied blocks are kept), and
 the batch is all-or-nothing (a missing anchor aborts before anything is written).
+Hooks chain per slot, so two apps may steer the same (site, layer); what is
+refused is two apps binding the same runner name (``XMIX-DEFINES``) or driving
+the same gate sink (``XMIX-GATES``), since either would silently clobber.
 
 Usage:
     python -m vllm.activations_extractor.xmix.apply app2_synth.py [--dry-run]
@@ -47,8 +50,12 @@ from vllm.activations_extractor.xmix.spec import SPEC
 _APPLY_RE = re.compile(r"^#\s*>>> XMIX-APPLY file=(\S+) anchor=(\S+) <<<\s*$")
 _FOOTPRINT_RE = re.compile(
     r"^#\s*>>> XMIX-FOOTPRINT flag=(\S+) submodule=(\S+) layers=(\S+) <<<")
-# Persisted footprint comment inside an applied app's sentinels (app-tagged).
-_APPLIED_FP_RE = re.compile(r"^#\s*xmix:footprint (\S+) (\S+) (\S+) (\S+)")
+_DEFINES_RE = re.compile(r"^#\s*>>> XMIX-DEFINES name=(\S+) <<<")
+_GATES_RE = re.compile(r"^#\s*>>> XMIX-GATES sink=(\S+) <<<")
+# Persisted claim comments inside an applied app's sentinels (app-tagged):
+# ``# xmix:defines <app> <name>`` / ``# xmix:gates <app> <sink>``.
+_APPLIED_DEF_RE = re.compile(r"^#\s*xmix:defines (\S+) (\S+)")
+_APPLIED_GATE_RE = re.compile(r"^#\s*xmix:gates (\S+) (\S+)")
 # Meta lines emitted by codegen that must NOT be injected (display only).
 _META_PREFIXES = ("# >>> ", "#     (executes at:", "# === ", "# --- user preamble")
 
@@ -126,30 +133,30 @@ def parse_footprints(text: str) -> list[tuple[str, str, object]]:
     return out
 
 
-def _scan_applied_footprints() -> list[tuple[str, str, str, object]]:
-    """Persisted ``# xmix:footprint <app> <flag> <submodule> <layers>`` lines
-    across all target files → ``(app, flag, submodule, layers)`` of applied apps."""
-    out = []
+def parse_claims(text: str, tag_re: re.Pattern) -> list[str]:
+    """Single-value header tags (``XMIX-DEFINES`` / ``XMIX-GATES``) from a synth
+    file → the claimed names, in order, deduplicated."""
+    out: list[str] = []
+    for line in text.splitlines():
+        m = tag_re.match(line.strip())
+        if m and m.group(1) not in out:
+            out.append(m.group(1))
+    return out
+
+
+def _scan_applied(claim_re: re.Pattern) -> list[tuple[str, str]]:
+    """Persisted ``# xmix:<kind> <app> <value>`` lines across all target files →
+    ``(app, value)`` of already-applied apps."""
+    out: list[tuple[str, str]] = []
     for file in _all_anchor_files():
         path = Path(file)
         if not path.exists():
             continue
         for line in path.read_text().splitlines():
-            m = _APPLIED_FP_RE.match(line.strip())
+            m = claim_re.match(line.strip())
             if m:
-                out.append((m.group(1), m.group(2), m.group(3),
-                            _parse_layers(m.group(4))))
+                out.append((m.group(1), m.group(2)))
     return out
-
-
-def _overlap(a, b) -> bool:
-    return a == _ALL or b == _ALL or bool(a & b)
-
-
-def _overlap_str(a, b) -> str:
-    if a == _ALL or b == _ALL:
-        return _ALL
-    return "{" + ",".join(str(x) for x in sorted(a & b)) + "}"
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -247,6 +254,8 @@ def cmd_apply(paths: list[str], app_override: str | None,
     plan: list[tuple[str, str, str, list[str]]] = []  # (file, anchor, app, code)
     batch_apps: list[str] = []
     app_fps: dict[str, list[tuple[str, str, object]]] = {}
+    app_defs: dict[str, list[str]] = {}
+    app_gates: dict[str, list[str]] = {}
     for p in paths:
         app_id = _app_id_from(p, app_override)
         if app_id in batch_apps:
@@ -259,10 +268,13 @@ def cmd_apply(paths: list[str], app_override: str | None,
         for file, anchor, code in blocks:
             plan.append((file, anchor, app_id, code))
         app_fps[app_id] = parse_footprints(text)
+        app_defs[app_id] = parse_claims(text, _DEFINES_RE)
+        app_gates[app_id] = parse_claims(text, _GATES_RE)
 
-    # Refuse overlapping interventions (same flag+submodule+layers) within the
-    # batch and against already-applied apps. All-or-nothing — before any write.
-    _check_conflicts(batch_apps, app_fps)
+    # Refuse two apps that bind the same runner name or drive the same gate
+    # sink — within the batch and against already-applied apps. All-or-nothing
+    # — before any write.
+    _check_conflicts(batch_apps, app_defs, app_gates)
 
     # Group by target file, preserving order.
     by_file: dict[str, list[tuple[str, str, list[str]]]] = {}
@@ -287,15 +299,20 @@ def cmd_apply(paths: list[str], app_override: str | None,
                          + "; ".join(missing))
 
     # Pass 2: refresh this batch's apps, stack the blocks, write/preview once.
-    # An app's footprints are persisted into its runner_postload block so the
-    # conflict check can see them on a later apply (removed on revert).
+    # An app's footprints and claims are persisted into its runner_postload
+    # block so the conflict check can see them on a later apply (removed on
+    # revert).
     batch_set = set(batch_apps)
     for file, items in by_file.items():
         lines = _strip_app_regions(file_lines[file], batch_set)
         for anchor, app, code in items:
-            if anchor == "runner_postload" and app_fps.get(app):
-                code = [f"# xmix:footprint {app} {flag} {sub} {_layers_str(lay)}"
-                        for flag, sub, lay in app_fps[app]] + code
+            if anchor == "runner_postload":
+                code = (
+                    [f"# xmix:footprint {app} {flag} {sub} {_layers_str(lay)}"
+                     for flag, sub, lay in app_fps.get(app, [])]
+                    + [f"# xmix:defines {app} {n}" for n in app_defs.get(app, [])]
+                    + [f"# xmix:gates {app} {s}" for s in app_gates.get(app, [])]
+                    + code)
             lines = _insert_stacked(lines, anchor, app, code)
         text = "\n".join(lines) + "\n"
         if dry_run:
@@ -305,21 +322,28 @@ def cmd_apply(paths: list[str], app_override: str | None,
             print(f"applied {sorted(batch_set)} -> {file}", file=sys.stderr)
 
 
-def _check_conflicts(batch_apps: list[str],
-                     app_fps: dict[str, list[tuple[str, str, object]]]) -> None:
-    """Raise if any per-layer slot (flag+submodule+overlapping layers) is claimed
-    by two apps — within this batch or against an already-applied app."""
-    batch = [(app, flag, sub, lay)
-             for app in batch_apps for flag, sub, lay in app_fps.get(app, [])]
-    existing = [e for e in _scan_applied_footprints()
-                if e[0] not in set(batch_apps)]  # batch apps get refreshed
-    for i, (app, flag, sub, lay) in enumerate(batch):
-        for app2, flag2, sub2, lay2 in batch[i + 1:] + existing:
-            if flag == flag2 and sub == sub2 and _overlap(lay, lay2):
-                raise ApplyError(
-                    f"'{app}' conflicts with '{app2}' at ({flag}, {sub}) "
-                    f"layers {_overlap_str(lay, lay2)}; nothing applied "
-                    f"(only one hook would survive at that slot)")
+def _check_conflicts(batch_apps: list[str], app_defs: dict[str, list[str]],
+                     app_gates: dict[str, list[str]]) -> None:
+    """Raise if two apps — within this batch or against an already-applied
+    app — bind the same runner name or drive the same gate sink. Hook slots
+    themselves chain, so overlapping (flag, submodule, layer) is allowed."""
+    checks = (
+        (app_defs, _APPLIED_DEF_RE, "define",
+         "the later construction would silently replace the earlier object"),
+        (app_gates, _APPLIED_GATE_RE, "gate",
+         "one condition's mask would overwrite the other's"),
+    )
+    batch_set = set(batch_apps)
+    for claims, applied_re, verb, why in checks:
+        batch = [(app, v) for app in batch_apps for v in claims.get(app, [])]
+        existing = [e for e in _scan_applied(applied_re)
+                    if e[0] not in batch_set]  # batch apps get refreshed
+        for i, (app, value) in enumerate(batch):
+            for app2, value2 in batch[i + 1:] + existing:
+                if value == value2:
+                    raise ApplyError(
+                        f"'{app}' and '{app2}' both {verb} '{value}'; nothing "
+                        f"applied ({why})")
 
 
 def cmd_revert(paths: list[str], app_override: str | None) -> None:

@@ -1,0 +1,46 @@
+# model: mixtral
+
+# Dominance score (arXiv:2506.12880, Eq. 3) -- Mixtral-8x7B variant of
+# dominance.xmix for the paper's overhead sweep. See dominance.xmix for the
+# full description of the two passes, the requirements and how to inspect
+# the buffers; only the per-model notes are repeated here.
+#
+# Mixtral-8x7B-Instruct-v0.1: 32 layers, 32 query heads / 8 kv heads, head_dim
+# 128, hidden 4096, served at TP=2 in float16. The attention block is dense
+# (only the MLP is MoE), so 'attention.post' is the same residual-stream site
+# as on Llama: after o_proj and its TP all-reduce, before
+# post_attention_layernorm. MixtralDecoderLayer implements
+# set_post_attn_pre_norm_hook and MixtralAttention exposes layer_idx, o_proj
+# and attn exactly as install_layer() expects.
+#
+# Layer window: identical to Llama (15..21 of 32), same depth, same count.
+#
+# Buffers: two of [7, max_num_seqs, heads_per_rank, max_sources] fp32 per
+# rank -- 2 x 7 x 32 x 16 x 2048 x 4 B = 59 MB at TP=2 with --max-num-seqs 32.
+
+from vllm.v1.attention.ops.attn_score_export import (
+    AttnDominanceExport,
+    AttnScoreExportContext,
+)
+
+# `layers` is the single source of truth for which layers are exported: it
+# sizes the buffers, fixes the layer -> slot mapping, and steers_layer() below
+# consults it at install. Keep it equal to the .layer[lo:hi] window of the
+# read op at the bottom of this file.
+self.dominance_scores = AttnScoreExportContext(
+    max_num_reqs=self.max_num_reqs,
+    num_q_heads=self.num_query_heads,
+    max_sources=2048,
+    max_model_len=self.max_model_len,
+    block_size=self.cache_config.block_size,
+    device=self.device,
+    layers=list(range(15, 22)))
+
+self.dominance = AttnDominanceExport(
+    scores=self.dominance_scores,
+    hidden_size=self.model_config.hidden_size,
+    head_dim=self.model_config.get_head_size(),
+    model_dtype=self.model_config.dtype,
+    device=self.device)
+
+m.read(self.dominance.run).layer[15:21].submodule("attention.post")

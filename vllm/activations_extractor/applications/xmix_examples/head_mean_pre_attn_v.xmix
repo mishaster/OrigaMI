@@ -1,0 +1,22 @@
+# model: llama
+
+# Debug app for the TP full-view path at the q/k/v hook points.
+# (Single-site version: pre_attn.q only. See head_mean.xmix for all six sites.)
+#
+# HeadMeanProbe declares tp_view="full", so each rank all-gathers q across the TP
+# group before the probe runs, and the probe averages over every head:
+#   self.head_mean.output[layer, :n]  = q.view(n, H, head_dim).mean(dim=1)
+#   self.head_mean.heads_seen[layer]  = H
+# Verify: heads_seen == 32 (Llama-3.1-8B q heads) at any TP size, and output
+# matches a TP=1 run at bf16 tolerance.
+
+from vllm.activations_extractor.read_activations import HeadMeanProbe
+
+self.head_mean = HeadMeanProbe(
+    num_layers=self.model_config.hf_config.num_hidden_layers,
+    head_dim=self.model_config.get_head_size(),
+    max_tokens=self.scheduler_config.max_num_batched_tokens,
+    dtype=self.model_config.dtype,
+    device=self.device)
+
+m.read(self.head_mean.run).layer("all").submodule("attention.pre_attn.v")

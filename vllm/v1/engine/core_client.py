@@ -141,6 +141,9 @@ class EngineCoreClient(ABC):
     def reset_prefix_cache(self) -> None:
         raise NotImplementedError
 
+    def set_app_memory(self, app_key: str, enabled: bool) -> dict:
+        raise NotImplementedError
+
     def sleep(self, level: int = 1) -> None:
         raise NotImplementedError
 
@@ -209,6 +212,9 @@ class EngineCoreClient(ABC):
         raise NotImplementedError
 
     async def reset_prefix_cache_async(self) -> None:
+        raise NotImplementedError
+
+    async def set_app_memory_async(self, app_key: str, enabled: bool) -> dict:
         raise NotImplementedError
 
     async def sleep_async(self, level: int = 1) -> None:
@@ -289,6 +295,9 @@ class InprocClient(EngineCoreClient):
 
     def reset_prefix_cache(self) -> None:
         self.engine_core.reset_prefix_cache()
+
+    def set_app_memory(self, app_key: str, enabled: bool) -> dict:
+        return self.engine_core.set_app_memory(app_key, enabled)
 
     def sleep(self, level: int = 1) -> None:
         self.engine_core.sleep(level)
@@ -754,6 +763,9 @@ class SyncMPClient(MPClient):
     def reset_prefix_cache(self) -> None:
         self.call_utility("reset_prefix_cache")
 
+    def set_app_memory(self, app_key: str, enabled: bool) -> dict:
+        return self.call_utility("set_app_memory", app_key, enabled)
+
     def add_lora(self, lora_request: LoRARequest) -> bool:
         return self.call_utility("add_lora", lora_request)
 
@@ -957,6 +969,9 @@ class AsyncMPClient(MPClient):
 
     async def reset_prefix_cache_async(self) -> None:
         await self.call_utility_async("reset_prefix_cache")
+
+    async def set_app_memory_async(self, app_key: str, enabled: bool) -> dict:
+        return await self.call_utility_async("set_app_memory", app_key, enabled)
 
     async def sleep_async(self, level: int = 1) -> None:
         await self.call_utility_async("sleep", level)

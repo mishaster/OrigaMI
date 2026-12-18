@@ -173,6 +173,11 @@ from vllm.activations_extractor.write_activations import (
 )
 from vllm.activations_extractor.cond_kernels import CondProjCosSim
 from vllm.activations_extractor.moe_router_steering import MoERouterLogitSteerer
+# Importing registers the vllm::app_hook custom op before the first trace.
+from vllm.activations_extractor.toggle_registry import (register_app, make_hook,
+                                                        full_view, app_bit, N_WORDS)
+# XMIX_MEM_TOGGLE: no-op context unless enabled; xmix synth blocks build apps in it.
+from vllm.activations_extractor.app_memory import app_memory_pool
 
 from .utils import (
     AttentionGroup,
@@ -358,7 +363,7 @@ class GPUModelRunner(
             self.max_encoder_len = scheduler_config.max_num_encoder_input_tokens
         else:
             self.max_encoder_len = 0
-        # Misha - Add shared memory buffer allocation
+        # xMIx - Add shared memory buffer allocation
         
         data_shape = (self.model_config.hf_config.num_hidden_layers,self.scheduler_config.max_num_batched_tokens,self.model_config.hf_config.hidden_size)
         dtype = self.model_config.dtype  
@@ -405,18 +410,16 @@ class GPUModelRunner(
         
         #self.steering_vectors = torch.full((self.hidden_size,), 10,device=self.device, dtype=self.model_config.dtype)
         self.hooking_dict = tree()
-        MAX_VECS = 15
         self.steering_vectors = torch.randn((1,), device=self.device, dtype=self.model_config.dtype)
         #self.scaling_vecs_per_token= torch.zeros((2048,MAX_VECS),dtype=torch.int32,device = self.device)
-        self.scaling_vecs_per_token= torch.zeros((1,MAX_VECS),dtype=torch.int32,device = self.device)
-        #refusal_vector_path = "/home/michael/vllm/vllm/activations_extractor/applications/arditi_app_1/direction.pt"
-        #execution_avg_vector_path = "/home/michael/vllm/vllm/activations_extractor/applications/seal_app_2/execution_avg_vector.pt"
-        #reflection_avg_vector_path = "/home/michael/vllm/vllm/activations_extractor/applications/seal_app_2/reflection_avg_vector.pt"
-        #transition_avg_vector_path = "/home/michael/vllm/vllm/activations_extractor/applications/seal_app_2/transition_avg_vector.pt"
-        refusal_vector_path = "/home/michael.blum/vLLM_Patched/vllm/activations_extractor/applications/arditi_app_1/direction.pt"
-        execution_avg_vector_path = "/home/michael.blum/vLLM_Patched/vllm/activations_extractor/applications/seal_app_2/execution_avg_vector.pt"
-        reflection_avg_vector_path = "/home/michael.blum/vLLM_Patched/vllm/activations_extractor/applications/seal_app_2/reflection_avg_vector.pt"
-        transition_avg_vector_path = "/home/michael.blum/vLLM_Patched/vllm/activations_extractor/applications/seal_app_2/transition_avg_vector.pt"
+        # App data ships inside the package: vllm/activations_extractor/applications.
+        _app_data = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+            "activations_extractor", "applications")
+        refusal_vector_path = os.path.join(_app_data, "arditi_app_1", "direction.pt")
+        execution_avg_vector_path = os.path.join(_app_data, "seal_app_2", "execution_avg_vector.pt")
+        reflection_avg_vector_path = os.path.join(_app_data, "seal_app_2", "reflection_avg_vector.pt")
+        transition_avg_vector_path = os.path.join(_app_data, "seal_app_2", "transition_avg_vector.pt")
         #self.steering_vector = torch.load(vector_path)
         self.raw_execution_vector = torch.load(execution_avg_vector_path, map_location=self.device, weights_only=True).to(self.model_config.dtype)
         self.raw_reflection_vector = torch.load(reflection_avg_vector_path , map_location=self.device, weights_only=True).to(self.model_config.dtype)
@@ -425,10 +428,7 @@ class GPUModelRunner(
         self.refusal_vector = torch.load(refusal_vector_path, map_location=self.device, weights_only=True).to(self.model_config.dtype)
         self.arbitrary_vector = torch.full((self.hidden_size,), 0.1,device=self.device, dtype=self.model_config.dtype)
         #self.refusal_vector = torch.nn.functional.normalize(raw_refusal_vector, p=2, dim=-1).unsqueeze(0)
-        self.steered_tokens_index_vector= torch.zeros((1,),dtype = torch.int32, device=self.device)
         self.steered_tokens_num  = torch.zeros((1,),dtype= torch.int32, device = self.device)
-        self.steered_indices_vectors = torch.zeros((1,MAX_VECS),dtype=torch.int32,device=self.device)
-        self.vecs_per_token_num = torch.zeros((MAX_VECS,),dtype=torch.int32,device=self.device)
         self.vec_indices = torch.full((2048,),1, dtype=torch.int32, device=self.device)
 
         # App 5 - SteerMoe Mixtral       
@@ -437,7 +437,7 @@ class GPUModelRunner(
         #num_experts = hf.num_local_experts
         # (L, E) sign tensor — replace with torch.load(...) of a real SteerMoE artifact
         #self.moe_router_weights = torch.zeros((num_layers, num_experts), dtype=torch.int32, device=self.device,)
-        self.moe_router_weights = torch.load( "/home/michael.blum/vLLM_Patched/vllm/activations_extractor/applications/steermoe_app_5/moe_weights_mixtral_safety.pt",
+        self.moe_router_weights = torch.load( os.path.join(_app_data, "steermoe_app_5", "moe_weights_mixtral_safety.pt"),
             map_location=self.device,)
         # Shared per-token gate. All-ones = SteerMoE-faithful (unconditional).
         self.moe_router_input_map = torch.ones(2048, dtype=torch.int32, device=self.device)
@@ -462,15 +462,15 @@ class GPUModelRunner(
                                                      vec_indices=  self.indices_across_all_tokens,
                                                      n_vecs_per_token=self.num_of_vecs_across_all_tokens)
         # App 7
-        self.r_7 = torch.rand((self.hidden_size),dtype=self.model_config.dtype,device=self.device)  
-        self.scalar_7 = torch.rand((1),dtype=self.model_config.dtype,device=self.device)
-        self.kl_than_steer = SteeringVectorScaledAdder(r=self.r_7,coeff=self.scalar_7,max_tokens=2048)
-        # Misha change - end
+        #self.r_7 = torch.rand((self.hidden_size),dtype=self.model_config.dtype,device=self.device)  
+        #self.scalar_7 = torch.rand((1),dtype=self.model_config.dtype,device=self.device)
+        #self.kl_than_steer = SteeringVectorScaledAdder(r=self.r_7,coeff=self.scalar_7,max_tokens=2048)
+        # xMIx change - end
         # App 4
         # Truth Probe, 1 Linear Probe, LLMs Know More Than They Show Paper
-        self.truth_probe_weight = torch.rand((1,self.model_config.hidden_size),dtype=self.model_config.dtype,device = self.device)
-        self.truth_probe_bias = torch.rand((1,),dtype=self.model_config.dtype,device = self.device)
-        self.truth_probe = LinearProbe(max_tokens = 2048, weights= self.truth_probe_weight, bias = self.truth_probe_bias)
+        #self.truth_probe_weight = torch.rand((1,self.model_config.hidden_size),dtype=self.model_config.dtype,device = self.device)
+        #self.truth_probe_bias = torch.rand((1,),dtype=self.model_config.dtype,device = self.device)
+        #self.truth_probe = LinearProbe(max_tokens = 2048, weights= self.truth_probe_weight, bias = self.truth_probe_bias)
         # App 1 Config for Llama (for real refusal):
         #steer_refusal_vec = SteeringVectorDotSubtractNormalized(hidden_size = self.model_config.hidden_size, max_tokens = 2048,steering_vector = self.refusal_vector,
         #    vec_indices = self.vec_indices,
@@ -482,10 +482,66 @@ class GPUModelRunner(
         # App 3 Llama
         #self.condition_projector = torch.full((self.model_config.hidden_size,self.model_config.hidden_size), 0.1, device=self.device, dtype=torch.float32)
         #self.cosine_similarity_instance = CondProjCosSim(condition_projector= self.condition_projector , threshold=0.2, max_tokens = 2048)
-        #self.cosine_similarity_instance.set_output_buffers(out_bool=[steer_refusal_vec.vec_indices])
+        #self.cosine_similarity_instance.set_output_buffers(out_bool=[self.steer_refusal_vec.vec_indices])
         # Sampler
         
         # xmix:anchor runner_setup
+        # xmix 'attention.scores' buffers (env-gated). Allocated here, before
+        # profiling, so the KV-cache budget accounts for them.
+        self.attn_scores = None
+        self.attn_scores_rec = None
+        # Tracked-request mode: the recorder's per-step mark function (a bound
+        # method, deliberately not a second reference to the recorder object:
+        # dump_probe_buffers collects every recorder-typed attribute).
+        self._xmix_mark_tracked = None
+        _scores_t = os.environ.get("XMIX_ATTN_SCORES_THRESHOLD")
+        if _scores_t is not None:
+            from vllm.activations_extractor.attn_scores import AttnScoresBuffers
+            _scores_layers = os.environ.get("XMIX_ATTN_SCORES_LAYERS")  # "0,5,12"
+            # backend: "recompute" (LSE + Triton QK^T recompute, the verified
+            # reference) or "fa" (in-kernel extraction; needs the patched
+            # vllm-flash-attn build). CAND_FACTOR sizes the fa candidate rows.
+            self.attn_scores = AttnScoresBuffers(
+                num_layers=self.model_config.hf_config.num_hidden_layers,
+                num_heads=self.model_config.get_num_attention_heads(self.parallel_config),
+                num_kv_heads=self.model_config.get_num_kv_heads(self.parallel_config),
+                head_size=self.model_config.get_head_size(),
+                max_tokens=self.scheduler_config.max_num_batched_tokens,
+                max_num_reqs=self.max_num_reqs,
+                max_model_len=self.max_model_len,
+                t=float(_scores_t),
+                layers=[int(x) for x in _scores_layers.split(",")] if _scores_layers else None,
+                device=self.device,
+                max_bytes=float(os.environ.get("XMIX_ATTN_SCORES_MAX_GB", "8")) * 2**30,
+                backend=os.environ.get("XMIX_ATTN_SCORES_BACKEND", "recompute"),
+                cand_factor=int(os.environ.get("XMIX_ATTN_SCORES_CAND_FACTOR", "8")),
+                # XMIX_ATTN_SCORES_FA_ORDER=asc|desc: key-block order of the fa kernel
+                fa_ascending=os.environ.get("XMIX_ATTN_SCORES_FA_ORDER", "asc") != "desc",
+            )
+            if self.cascade_attn_enabled:
+                logger.warning(
+                    "xmix attention.scores: cascade attention is enabled; steps that "
+                    "take the cascade path produce no scores. Use --disable-cascade-attn."
+                )
+            # Verification recorder (xmix_examples/verify_attn_scores.sh): keeps
+            # one request's rows by absolute position, dumped via /v1/probe_dump.
+            _rec_len = os.environ.get("XMIX_ATTN_SCORES_RECORD_LEN")
+            if _rec_len is not None:
+                from vllm.activations_extractor.attn_scores import AttnScoresRecorder
+                # XMIX_ATTN_SCORES_TRACK_REQ=<substr>: record only the request
+                # whose id contains it (x-request-id header -> "cmpl-<id>-0"),
+                # so it can be followed under concurrent load.
+                self.attn_scores_rec = AttnScoresRecorder(
+                    self.attn_scores,
+                    num_layers=self.model_config.hf_config.num_hidden_layers,
+                    max_record_len=int(_rec_len),
+                    device=self.device,
+                    track_substr=os.environ.get("XMIX_ATTN_SCORES_TRACK_REQ"),
+                )
+                if self.attn_scores_rec.track_substr is not None:
+                    self._xmix_mark_tracked = self.attn_scores_rec.mark_tracked
+                    logger.info("xmix attention.scores recorder: tracking only requests "
+                                "whose id contains %r", self.attn_scores_rec.track_substr)
         self.sampler = Sampler(logprobs_mode=self.model_config.logprobs_mode)
 
         self.eplb_state: EplbState | None = None
@@ -499,6 +555,9 @@ class GPUModelRunner(
         # self.model: nn.Module  # Set after load_model
         # Initialize in initialize_kv_cache
         self.kv_caches: list[torch.Tensor] = []
+        # XMIX_MEM_TOGGLE: set by Worker.initialize_from_config; the raw KV
+        # tensors are then elastic (see device_allocator/elastic_kv.py).
+        self.elastic_kv = None
         # Initialize in initialize_kv_cache_tensors
         self.cross_layers_kv_cache: torch.Tensor | None = None
         self.cross_layers_attn_backend: type[AttentionBackend] | None = None
@@ -613,6 +672,12 @@ class GPUModelRunner(
         # Persistent buffers for CUDA graphs.
         self.input_ids = self._make_buffer(self.max_num_tokens, dtype=torch.int32)
         self.positions = self._make_buffer(self.max_num_tokens, dtype=torch.int64)
+        # xMIx per-request app selection: packed per-token bit words, row i =
+        # flattened batch row i. Fixed address (read by captured app kernels);
+        # filled in _prepare_inputs (real steps) and _dummy_run (all ones).
+        self.app_mask = self._make_buffer(
+            self.max_num_tokens, N_WORDS, dtype=torch.int64
+        )
         self.query_start_loc = self._make_buffer(
             self.max_num_reqs + 1, dtype=torch.int32
         )
@@ -1374,6 +1439,14 @@ class GPUModelRunner(
             out=positions_np,
         )
 
+        # xMIx: per-token app-selection words, same gather as positions.
+        np.take(
+            self.input_batch.app_mask_cpu,
+            req_indices,
+            axis=0,
+            out=self.app_mask.np[:total_num_scheduled_tokens],
+        )
+
         # Calculate M-RoPE positions.
         # Only relevant for models using M-RoPE (e.g, Qwen2-VL)
         if self.uses_mrope:
@@ -1484,6 +1557,17 @@ class GPUModelRunner(
         # Fill unused with 0 for full cuda graph mode.
         self.seq_lens.np[num_reqs:].fill(0)
         self.seq_lens.copy_to_gpu()
+
+        # xMIx: zero the cudagraph padding rows (stale from a larger earlier
+        # batch) and ship exactly the rows the model will see.
+        app_mask_rows = num_tokens_padded
+        if num_tokens_across_dp is not None:
+            app_mask_rows = max(
+                app_mask_rows,
+                int(num_tokens_across_dp[self.parallel_config.data_parallel_rank]),
+            )
+        self.app_mask.np[total_num_scheduled_tokens:app_mask_rows] = 0
+        self.app_mask.copy_to_gpu(app_mask_rows)
 
         num_tokens = [self.requests[r].num_tokens for r in self.input_batch.req_ids]
         num_tokens_np = np.array(num_tokens, dtype=np.int32)
@@ -2624,24 +2708,24 @@ class GPUModelRunner(
         # Copy some objects so they don't get modified after returning.
         # This is important when using async scheduling.
         req_ids_output_copy = self.input_batch.req_ids.copy()
-        #print(f"Misha Debug - line 2511 -  req_ids_output_copy:{req_ids_output_copy}")
+        #print(f"xMIx Debug - line 2511 -  req_ids_output_copy:{req_ids_output_copy}")
         req_id_to_index_output_copy = self.input_batch.req_id_to_index.copy()
 
-        #print(f"Misha Debug - line 2514 -  req_id_to_index_output_copy :{req_id_to_index_output_copy}")
+        #print(f"xMIx Debug - line 2514 -  req_id_to_index_output_copy :{req_id_to_index_output_copy}")
         num_sampled_tokens = sampler_output.sampled_token_ids.shape[0]
-        #print(f"Misha Debug - line 2516 -  num_sampled_tokens :{num_sampled_tokens }")
+        #print(f"xMIx Debug - line 2516 -  num_sampled_tokens :{num_sampled_tokens }")
         sampled_token_ids = sampler_output.sampled_token_ids
         logprobs_tensors = sampler_output.logprobs_tensors
         invalid_req_indices = []
         cu_num_new_tokens: list[int] | None = None
         if not self.use_async_scheduling:
-            #print("Misha debug - _bookkeeping_sync - NOT async_scheduling - Line 2539",flush=True)
+            #print("xMIx debug - _bookkeeping_sync - NOT async_scheduling - Line 2539",flush=True)
             # Get the valid generated tokens.
             max_gen_len = sampled_token_ids.shape[-1]
             if max_gen_len == 1:
                 # No spec decode tokens.
                 valid_sampled_token_ids = self._to_list(sampled_token_ids,activations,num_sampled_tokens,req_id_to_index_output_copy)
-                #print(f"Misha Debug - line 2524 - valid_sampled_token_ids:{valid_sampled_token_ids}")
+                #print(f"xMIx Debug - line 2524 - valid_sampled_token_ids:{valid_sampled_token_ids}")
             else:
                 # Includes spec decode tokens.
                 valid_sampled_token_ids = self.rejection_sampler.parse_output(
@@ -2662,7 +2746,7 @@ class GPUModelRunner(
             invalid_req_indices = discard_sampled_tokens_req_indices.tolist()
             invalid_req_indices_set = set(invalid_req_indices)
 
-            #print("Misha debug - _bookkeeping_sync - YES async_scheduling - Line 2566",flush=True)
+            #print("xMIx debug - _bookkeeping_sync - YES async_scheduling - Line 2566",flush=True)
             # Cache the sampled tokens on the GPU and avoid CPU sync.
             # These will be copied into input_ids in the next step
             # when preparing inputs.
@@ -2751,11 +2835,7 @@ class GPUModelRunner(
     def _model_forward(
         self,
         steering_vectors : torch.Tensor,
-        steered_tokens_index_vector : torch.Tensor,
         steered_tokens_num : torch.Tensor,
-        steered_indices_vectors : torch.Tensor,
-        vecs_per_token_num : torch.Tensor,
-        scaling_vecs_per_token : torch.Tensor,
         input_ids: torch.Tensor | None = None,
         positions: torch.Tensor | None = None,
         intermediate_tensors: IntermediateTensors | None = None,
@@ -2784,18 +2864,14 @@ class GPUModelRunner(
         #self.model.cudagraph_intervention_func("mlp",False,12)
         #if get_tensor_model_parallel_rank() == 0:
         #    for layer in self.model.model.layers:
-        #        print(f"Misha Debug - line 2716 vec_indices ptr at init: {steer_refusal_vec.vec_indices.data_ptr()}")
+        #        print(f"xMIx Debug - line 2716 vec_indices ptr at init: {steer_refusal_vec.vec_indices.data_ptr()}")
         return self.model(
             input_ids=input_ids,
             positions=positions,
             intermediate_tensors=intermediate_tensors,
             inputs_embeds=inputs_embeds,
             steering_vectors = steering_vectors,
-            steered_tokens_index_vector = steered_tokens_index_vector,
             steered_tokens_num = steered_tokens_num,
-            steered_indices_vectors = steered_indices_vectors,
-            vecs_per_token_num = vecs_per_token_num, 
-            scaling_vecs_per_token = scaling_vecs_per_token,
             **model_kwargs,
         )
 
@@ -2867,6 +2943,10 @@ class GPUModelRunner(
 
                 num_reqs = self.input_batch.num_reqs
                 req_ids = self.input_batch.req_ids
+                if self._xmix_mark_tracked is not None:
+                    # xmix tracked-request recorder: mark this step's batch rows
+                    # on the host, before the forward (row r <-> req_ids[r]).
+                    self._xmix_mark_tracked(req_ids)
                 tokens = [scheduler_output.num_scheduled_tokens[i] for i in req_ids]
                 num_scheduled_tokens_np = np.array(tokens, dtype=np.int32)
                 max_num_scheduled_tokens = int(num_scheduled_tokens_np.max())
@@ -2959,27 +3039,27 @@ class GPUModelRunner(
         #self.steered_tokens_num.copy_(num_scheduled_tokens)
         #self.steered_tokens_num = num_scheduled_tokens
         #if get_tensor_model_parallel_rank() == 0:
-        #    print(f"Misha_debug: gpu_model_runner line 2887, num_scheduled_tokens:{num_scheduled_tokens},self.stn:{self.steered_tokens_num}")
+        #    print(f"xMIx_debug: gpu_model_runner line 2887, num_scheduled_tokens:{num_scheduled_tokens},self.stn:{self.steered_tokens_num}")
         #self.steered_tokens_index_vector.zero_() 
         #if input_ids != None:
             #if get_tensor_model_parallel_rank() == 0:
-            #    print(f"Misha Debug - gpu_model_runner.py -line 2852 - len(i_i):{len(input_ids)} , inputs_ids:{input_ids}")
-            # Misha Debug - commented out to check perf
+            #    print(f"xMIx Debug - gpu_model_runner.py -line 2852 - len(i_i):{len(input_ids)} , inputs_ids:{input_ids}")
+            # xMIx Debug - commented out to check perf
         """
             for batch_idx,(token,pos) in enumerate(zip(input_ids,positions)):
                 if process_new_token(int(token)) == True:
                     if get_tensor_model_parallel_rank() == 0:
-                        print(f"Misha Debug - line 2864 - token_id:{token} contains \\n\\n")
-                        print(f"Misha Debug - line 2865 - batch_idx:{batch_idx} contains \\n\\n")
+                        print(f"xMIx Debug - line 2864 - token_id:{token} contains \\n\\n")
+                        print(f"xMIx Debug - line 2865 - batch_idx:{batch_idx} contains \\n\\n")
                     self.steered_tokens_index_vector[self.steered_tokens_num] = batch_idx
                     self.steered_tokens_num += 1
                     if get_tensor_model_parallel_rank() == 0:
-                        print(f"Misha Debug - line 2869 - self.steered_tokens_index_vector:{self.steered_tokens_index_vector} contains \\n\\n")
-                        print(f"Misha Debug - line 2870 - self.steered_tokens_num:{self.steered_tokens_num} contains \\n\\n")
-                        print(f"Misha Debug - line 2871 - self.steering_vectors:{self.steering_vectors}")
+                        print(f"xMIx Debug - line 2869 - self.steered_tokens_index_vector:{self.steered_tokens_index_vector} contains \\n\\n")
+                        print(f"xMIx Debug - line 2870 - self.steered_tokens_num:{self.steered_tokens_num} contains \\n\\n")
+                        print(f"xMIx Debug - line 2871 - self.steering_vectors:{self.steering_vectors}")
         """
         #if positions != None:
-        #    print(f"Misha Debug - gpu_model_runner.py -line 2853 - len(positions):{len(positions)} , positions:{positions}")
+        #    print(f"xMIx Debug - gpu_model_runner.py -line 2853 - len(positions):{len(positions)} , positions:{positions}")
         with (
             set_forward_context(
                 attn_metadata,
@@ -2995,11 +3075,7 @@ class GPUModelRunner(
         ):
             model_output = self._model_forward(
                 steering_vectors = self.steering_vectors,
-                steered_tokens_index_vector = self.steered_tokens_index_vector,
                 steered_tokens_num = self.steered_tokens_num,
-                steered_indices_vectors = self.steered_indices_vectors,
-                vecs_per_token_num = self.vecs_per_token_num,
-                scaling_vecs_per_token =self.scaling_vecs_per_token,
                 input_ids=input_ids,
                 positions=positions,
                 intermediate_tensors=intermediate_tensors,
@@ -3037,7 +3113,7 @@ class GPUModelRunner(
                     assert isinstance(hidden_states, IntermediateTensors)
                     hidden_states.kv_connector_output = kv_connector_output
                     self.kv_connector_output = kv_connector_output
-                    #print("Misha debug - reached vllm/v1/worker/gpu_model_runner.py:2820")
+                    #print("xMIx debug - reached vllm/v1/worker/gpu_model_runner.py:2820")
                     return hidden_states
 
                 if self.is_pooling_model:
@@ -3080,7 +3156,7 @@ class GPUModelRunner(
                 assert broadcasted is not None
                 logits = broadcasted["logits"]
 
-        #print("Misha debug - reached vllm/v1/worker/gpu_model_runner.py:2863")
+        #print("xMIx debug - reached vllm/v1/worker/gpu_model_runner.py:2863")
         self.execute_model_state = ExecuteModelState(
             scheduler_output,
             logits,
@@ -3093,7 +3169,7 @@ class GPUModelRunner(
             activations,
         )
         #if logits != None:
-        #    print(f"Misha Debug - gpu_model_runner.py -line 2965 - len(logits):{len(logits)} , logits:{logits}")
+        #    print(f"xMIx Debug - gpu_model_runner.py -line 2965 - len(logits):{len(logits)} , logits:{logits}")
         self.kv_connector_output = kv_connector_output
         return None
 
@@ -3144,8 +3220,8 @@ class GPUModelRunner(
             sampler_output = self._sample(logits, spec_decode_metadata)
             #has_match = match_mask.any()
             #if has_match == True:
-            #    print(f"Misha Debug - line 3049 - eol= match_mask:{match_mask}")
-            #    print(f"Misha Debug - line 3050 - eol= matching_index:{matching_index}")
+            #    print(f"xMIx Debug - line 3049 - eol= match_mask:{match_mask}")
+            #    print(f"xMIx Debug - line 3050 - eol= matching_index:{matching_index}")
 
         self.input_batch.prev_sampled_token_ids = None
 
@@ -3254,7 +3330,7 @@ class GPUModelRunner(
             )
 
         #if sampler_output.sampled_token_ids != None and get_tensor_model_parallel_rank() == 0:
-        #    print(f"Misha Debug - gpu_model_runner.py -line 3121 - len(sampler_output.sampled_token_ids ):{len(sampler_output.sampled_token_ids )} , sampler_output.sampled_token_ids :{sampler_output.sampled_token_ids}")
+        #    print(f"xMIx Debug - gpu_model_runner.py -line 3121 - len(sampler_output.sampled_token_ids ):{len(sampler_output.sampled_token_ids )} , sampler_output.sampled_token_ids :{sampler_output.sampled_token_ids}")
         if not self.use_async_scheduling:
             return output
         with record_function_or_nullcontext(
@@ -3685,14 +3761,14 @@ class GPUModelRunner(
         activations : torch.Tensor,
     ) -> dict[str, LogprobsTensors | None]:
         num_prompt_logprobs_dict = self.num_prompt_logprobs
-        #print("Misha debug - entered  _get_prompt_logprobs_dict - Line 3510")
+        #print("xMIx debug - entered  _get_prompt_logprobs_dict - Line 3510")
         if not num_prompt_logprobs_dict:
             return {}
 
         in_progress_dict = self.input_batch.in_progress_prompt_logprobs_cpu
         prompt_logprobs_dict: dict[str, LogprobsTensors | None] = {}
 
-        #print("Misha debug - entered  _get_prompt_logprobs_dict - Line 3512")
+        #print("xMIx debug - entered  _get_prompt_logprobs_dict - Line 3512")
         # Since prompt logprobs are a rare feature, prioritize simple,
         # maintainable loop over optimal performance.
         completed_prefill_reqs = []
@@ -3765,7 +3841,7 @@ class GPUModelRunner(
             )
 
             # Transfer GPU->CPU async.
-            #print("Misha Debug- Reached GPU->CPU ASYNC")
+            #print("xMIx Debug- Reached GPU->CPU ASYNC")
             chunk_slice = slice(start_idx, start_idx + num_logits)
             logprobs_tensors.logprob_token_ids[chunk_slice].copy_(
                 token_ids, non_blocking=True
@@ -3774,7 +3850,7 @@ class GPUModelRunner(
             logprobs_tensors.selected_token_ranks[chunk_slice].copy_(
                 ranks, non_blocking=True
             )
-            # Misha Debug - Copy activations here
+            # xMIx Debug - Copy activations here
 
             #if get_tensor_model_parallel_rank() == 0 and activations != None:
                  # STEP 1: Fire off async copies for ALL layers
@@ -3785,7 +3861,7 @@ class GPUModelRunner(
                      # We copy to the staging buffer first
                      #self.pinned_staging[i].copy_(activations[i], non_blocking=True)
 
-        #print("Misha Debug - Async case - line 3631")
+        #print("xMIx Debug - Async case - line 3631")
         # Remove requests that have completed prefill from the batch
         # num_prompt_logprobs_dict.
         for req_id in completed_prefill_reqs:
@@ -3796,7 +3872,7 @@ class GPUModelRunner(
         if prompt_logprobs_dict:
             self._sync_device()
 
-        # Misha Debug
+        # xMIx Debug
         #if get_tensor_model_parallel_rank() == 0 and activations != None:
             #self.shm_tensor.copy_(self.pinned_staging,non_blocking=True)
             #print(f"Gpu_model_runner dest port is:{self.activation_export_port }")
@@ -4158,34 +4234,88 @@ class GPUModelRunner(
                 #num_layers  = hf.num_hidden_layers
                 #num_experts = hf.num_local_experts
 
-                # xmix:anchor runner_postload 
+                # xmix:anchor runner_postload
+                # xmix 'attention.scores' producer: attach a LayerHandle to each
+                # attached layer's Attention module (read by FlashAttentionImpl)
+                # and register the recompute kernel as app 'xmix_scores_l{idx}'
+                # (alias 'xmix_scores' toggles every layer). Idempotent.
+                if self.attn_scores is not None:
+                    for layer in self.model.model.layers:
+                        idx = layer.self_attn.layer_idx
+                        if not self.attn_scores.has_layer(idx):
+                            continue
+                        attn = layer.self_attn.attn
+                        assert type(attn.impl).__name__ == "FlashAttentionImpl", \
+                            f"attention.scores needs the FlashAttention backend, got {type(attn.impl).__name__}"
+                        assert attn.impl.sliding_window == (-1, -1) and not attn.impl.logits_soft_cap \
+                            and attn.impl.alibi_slopes is None, \
+                            "attention.scores: sliding window / softcap / alibi not supported"
+                        if self.attn_scores.backend == "fa":
+                            assert attn.impl.vllm_flash_attn_version == 2, \
+                                "attention.scores backend 'fa' needs FlashAttention-2 " \
+                                f"(got FA{attn.impl.vllm_flash_attn_version}; set VLLM_FLASH_ATTN_VERSION=2)"
+                        handle = self.attn_scores.handle(idx)
+                        attn._xmix_scores = handle
+                        register_app(handle.app_key, self.attn_scores.KERNEL_ALIASES, handle.run)
+                        if getattr(self, "attn_scores_rec", None) is not None:
+                            # consumer on 'attention.scores': the recorder
+                            register_app(f"xmix_scores_rec_l{idx}", ["xmix_scores_rec"],
+                                         lambda x, _i=idx: self.attn_scores_rec.run(x, _i))
+                            layer.self_attn.set_attn_scores_hook(make_hook(f"xmix_scores_rec_l{idx}"), "r")
                 #if hasattr(self.model.model,"layers"):
                     #self.model.model.token_detector.set_output_buffers(steer_instance.token_indices,steer_instance.n_valid_buf)
                     #for layer in self.model.model.layers:
+                
+                #if hasattr(self.model.model,"layers"):
+                #    self.model.model.token_detector.set_output_buffers([self.steer_instance.input_map])
+
+                    # Register apps for eager-path toggling. The hooks installed
+                    # below go through make_hook -> torch.ops.vllm.app_hook, an
+                    # opaque custom op whose body re-checks the registry on every
+                    # non-replay forward (a plain flag would be frozen by the
+                    # no-guards trace). kernel_names are the request aliases the
+                    # /v1/custom_kernel_disable route matches; the app_key itself
+                    # always matches too.
+                    #register_app("steer_refusal_vec",
+                    #    ["dot_product_kernel", "subtract_projection"],
+                    #    lambda x: self.steer_refusal_vec.run(
+                    #        x, self.steering_vectors, self.steered_tokens_num))
+                    #register_app("steer_instance",
+                    #    ["add_scaled_summed"],
+                    #    lambda x: self.steer_instance.run(
+                    #        x, self.steering_vectors, self.steered_tokens_num))
+                    #register_app("truth_probe",
+                    #    ["triton_poi_fused_add_copy__sigmoid_slice",
+                    #     "triton_poi_fused_2", "triton_red_fused_3",
+                    #     "cublasDot", "cublasGemv"],
+                    #    lambda x: self.truth_probe.run(x))
+                    #register_app("token_detector",
+                    #    ["eol_mask"],
+                    #    self.model.model.token_detector)
+                    #for layer in self.model.model.layers:
 
                         # Config for Llama
-                        #if layer.self_attn.layer_idx  >= 15 and layer.self_attn.layer_idx <= 23:
-                        #    layer.set_post_mlp_hook(steer_refusal_vec.run,"w")
+                        #layer.set_post_mlp_hook(make_hook("steer_refusal_vec"),"w")
                         #layer.set_post_mlp_hook(steer_refusal_vec.run,"w")
-                        
-                        # Config for Qwen
+
+                        # Config for Qwen and LLama
                         #layer.set_post_mlp_hook(self.steer_refusal_vec.run,"w")
-                        
+
                         # Config for Mixtral
                         #layer.set_post_moe_hook(self.steer_refusal_vec.run,"w")
                         #layer.set_post_mlp_hook(self.steer_refusal_vec.run,"w")
-                        
+
+                        # App 2 Config for Llama, Qwen
+                        #layer.set_post_norm_pre_mlp_hook(make_hook("steer_instance"),"w")
                         #layer.set_post_mlp_hook(self.steer_instance.run,"w")
-                            
                         #layer.set_post_mlp_hook(reas_sched_layer.run,"r")
                         #if layer.self_attn.layer_idx == 12:
-                        
+
                         #layer.set_post_moe_hook(truth_probe.run,"r")
                         #layer.set_post_mlp_hook(truth_probe.run,"r")
-                
+
                         # App 4 LLama and Qwen3
-                        #if layer.self_attn.layer_idx == 13:
-                        #    layer.set_post_mlp_hook(truth_probe.run, "r")
+                        #layer.set_post_mlp_hook(make_hook("truth_probe"), "r")
                         
                         # App 4 Mixtral
                         #if layer.self_attn.layer_idx == 13:
@@ -4211,10 +4341,15 @@ class GPUModelRunner(
                         #if layer.self_attn.layer_idx <= 30 and layer.self_attn.layer_idx >= 11:
                         #    layer.set_post_moe_hook(self.linear_steer.run,"w")
 
-                            #print("Misha Debug - set steering flag for layer 20")
+                            #print("xMIx Debug - set steering flag for layer 20")
                             #layer.set_steering_buffer(torch.full((self.hidden_size,), 0.1,device=self.device, dtype=self.model_config.dtype))
-                #print("Misha Debug- passed buffer allocation vllm/v1/worker/gpu_model_runner.py:3878")
-                #Misha hacking - END
+                #print("xMIx Debug- passed buffer allocation vllm/v1/worker/gpu_model_runner.py:3878")
+                #xMIx hacking - END
+                # xMIx: dummy runs (profiling, warm-up, capture) let every app
+                # act on every row so memory is measured and graph nodes exist.
+                # Host copy issued before the model call, i.e. outside capture.
+                self.app_mask.np[:num_tokens_after_padding].fill(-1)
+                self.app_mask.copy_to_gpu(num_tokens_after_padding)
                 outputs = self.model(
                     input_ids=input_ids,
                     positions=positions,
@@ -4222,20 +4357,16 @@ class GPUModelRunner(
                     inputs_embeds=inputs_embeds,
                     steering_vectors = self.steering_vectors,
                     #steering_vectors = self.refusal_vector,
-                    steered_tokens_index_vector = self.steered_tokens_index_vector,
                     steered_tokens_num = self.steered_tokens_num,
-                    steered_indices_vectors = self.steered_indices_vectors,
-                    vecs_per_token_num = self.vecs_per_token_num,
-                    scaling_vecs_per_token =self.scaling_vecs_per_token,
                     **model_kwargs,
                 )
                 #self.model.cudagraph_add_conditional_node("mlp_fused_kernel",steer_instance.n_valid_buf)
 
             if self.use_aux_hidden_state_outputs:
-                #print("Misha Debug reached line 3885 in vllm/v1/worker/gpu_model_runner.py" )
+                #print("xMIx Debug reached line 3885 in vllm/v1/worker/gpu_model_runner.py" )
                 hidden_states, _ , activations = outputs
             else:
-                #print("Misha Debug reached line 3888 in vllm/v1/worker/gpu_model_runner.py" )
+                #print("xMIx Debug reached line 3888 in vllm/v1/worker/gpu_model_runner.py" )
                 hidden_states , activations = outputs
 
             if self.speculative_config and self.speculative_config.use_eagle():
@@ -4507,7 +4638,7 @@ class GPUModelRunner(
 
         # Add `is_profile` here to pre-allocate communication buffers
         #hidden_states, last_hidden_states , activations = self._dummy_run(
-        #print("Misha Debug- before call to _dummy_run vllm/v1/worker/gpu_model_runner.py:4164")
+        #print("xMIx Debug- before call to _dummy_run vllm/v1/worker/gpu_model_runner.py:4164")
         hidden_states, last_hidden_states = self._dummy_run(
             self.max_num_tokens, is_profile=True
         )
@@ -5121,10 +5252,28 @@ class GPUModelRunner(
             corresponding memory buffer for KV cache.
         """
         kv_cache_raw_tensors: dict[str, torch.Tensor] = {}
+        if self.elastic_kv is not None:
+            # XMIX_MEM_TOGGLE: tail blocks live beyond kv_cache_tensor.size
+            # (unbacked until mapped); the per-layer views therefore carry
+            # base+cap blocks while the scheduler starts with base.
+            if any("flex" in g.backend.__name__.lower()
+                   for g in self._attn_group_iterator()):
+                # FlexAttention reads num_gpu_blocks. Nothing is reserved
+                # before new_region, so dropping the allocator here is free.
+                logger.warning("XMIX_MEM_TOGGLE: elastic KV tail disabled "
+                               "(FlexAttention is not supported)")
+                self.elastic_kv = None
         for kv_cache_tensor in kv_cache_config.kv_cache_tensors:
-            tensor = torch.zeros(
-                kv_cache_tensor.size, dtype=torch.int8, device=self.device
-            )
+            if self.elastic_kv is not None:
+                assert kv_cache_tensor.size == (
+                    self.elastic_kv.base_blocks * self.elastic_kv.page), (
+                    kv_cache_tensor.size, self.elastic_kv.info())
+                tensor = self.elastic_kv.new_region(
+                    self._elastic_kv_stripes(kv_cache_tensor.shared_by[0]))
+            else:
+                tensor = torch.zeros(
+                    kv_cache_tensor.size, dtype=torch.int8, device=self.device
+                )
             for layer_name in kv_cache_tensor.shared_by:
                 kv_cache_raw_tensors[layer_name] = tensor
 
@@ -5138,6 +5287,36 @@ class GPUModelRunner(
             "Some layers are not correctly initialized"
         )
         return kv_cache_raw_tensors
+
+    def _elastic_kv_stripes(self, layer_name: str) -> int:
+        """XMIX_MEM_TOGGLE: number of leading dims before num_blocks in the
+        backend's MEMORY-order KV shape, i.e. how many separate pieces one
+        block is split into (2 for FlashAttention's (2, num_blocks, ...)).
+        The elastic region lays its base/tail out per piece; see
+        device_allocator/elastic_kv.py."""
+        probe = 7919  # sentinel num_blocks, unlikely to equal any other dim
+        for group in self._kv_cache_spec_attn_group_iterator():
+            spec = group.kv_cache_spec
+            if layer_name not in group.layer_names or not isinstance(
+                    spec, AttentionSpec):
+                continue
+            shape = group.backend.get_kv_cache_shape(
+                probe, spec.block_size, spec.num_kv_heads, spec.head_size,
+                cache_dtype_str=self.cache_config.cache_dtype)
+            try:
+                order = group.backend.get_kv_cache_stride_order()
+                assert len(order) == len(shape)
+            except (AttributeError, NotImplementedError):
+                order = tuple(range(len(shape)))
+            mem = [shape[i] for i in order]
+            assert mem.count(probe) == 1, (shape, order)
+            stripes = 1
+            for d in mem[:mem.index(probe)]:
+                stripes *= d
+            assert stripes in (1, 2), (
+                f"XMIX_MEM_TOGGLE: unsupported KV layout {mem} for {layer_name}")
+            return stripes
+        raise AssertionError(f"no attention group for layer {layer_name}")
 
     def _attn_group_iterator(self) -> Iterator[AttentionGroup]:
         return itertools.chain.from_iterable(self.attn_groups)
@@ -5540,11 +5719,11 @@ class GPUModelRunner(
                     pinned_staging_of_size = self.pinned_staging[i,:num_sampled_tokens]
                     pinned_staging_of_size.copy_(activations[i][:num_sampled_tokens], non_blocking=True)
         
-        #print(f"Misha Debug - line 5265 - self.pinned_staging[16,:1]:{self.pinned_staging[16,:num_sampled_tokens]}")
+        #print(f"xMIx Debug - line 5265 - self.pinned_staging[16,:1]:{self.pinned_staging[16,:num_sampled_tokens]}")
         """
         pinned = self.sampled_token_ids_pinned_cpu[: sampled_token_ids.shape[0]]
         pinned.copy_(sampled_token_ids, non_blocking=True)
-        # Misha Debug
+        # xMIx Debug
         self.transfer_event.record()
         self.transfer_event.synchronize()
         """
@@ -5555,5 +5734,3 @@ class GPUModelRunner(
             self.activation_export_socket.sendto(f"{num_sampled_tokens}".encode(), ("127.0.0.1",self.activation_export_port ))
         """
         return pinned.tolist()
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project

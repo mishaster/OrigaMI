@@ -25,6 +25,8 @@ from vllm.v1.sample.metadata import SamplingMetadata
 from vllm.v1.spec_decode.utils import is_spec_decode_unsupported
 from vllm.v1.utils import copy_slice
 from vllm.v1.worker.block_table import MultiGroupBlockTable
+# Per-request app selection (xMIx): packed bit words per request slot.
+from vllm.activations_extractor.toggle_registry import N_WORDS, request_mask
 
 
 @dataclass
@@ -130,6 +132,12 @@ class InputBatch:
             pin_memory=pin_memory,
         )
         self.num_computed_tokens_cpu = self.num_computed_tokens_cpu_tensor.numpy()
+
+        # xMIx per-request app selection: one packed row of N_WORDS int64 per
+        # request slot (all bits set = every enabled app acts). Gathered per
+        # token into the runner's pinned app_mask buffer in _prepare_inputs,
+        # so this array itself is never transferred and need not be pinned.
+        self.app_mask_cpu = np.full((max_num_reqs, N_WORDS), -1, dtype=np.int64)
 
         # Block table.
         self.block_table = MultiGroupBlockTable(
@@ -338,6 +346,12 @@ class InputBatch:
 
         self.num_computed_tokens_cpu[req_index] = request.num_computed_tokens
         self.block_table.add_row(request.block_ids, req_index)
+
+        # xMIx: which apps this request allows (vllm_xargs.apps). Absent ->
+        # all bits. Re-derived on every add (incl. resume after preemption).
+        sp = request.sampling_params
+        apps = sp.extra_args.get("apps") if (sp is not None and sp.extra_args) else None
+        self.app_mask_cpu[req_index] = request_mask(apps)
 
         if sampling_params := request.sampling_params:
             if self.is_spec_decode and is_spec_decode_unsupported(sampling_params):
@@ -551,6 +565,7 @@ class InputBatch:
             self.request_lora_mapping[i2],
             self.request_lora_mapping[i1],
         )
+        self.app_mask_cpu[[i1, i2]] = self.app_mask_cpu[[i2, i1]]
 
         if self.is_pooling_model:
             # Sampling and logits parameters don't apply to pooling models.
@@ -678,6 +693,7 @@ class InputBatch:
             self.request_lora_mapping[empty_index] = self.request_lora_mapping[
                 last_req_index
             ]
+            self.app_mask_cpu[empty_index] = self.app_mask_cpu[last_req_index]
 
             if self.is_pooling_model:
                 last_req_index -= 1

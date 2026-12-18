@@ -77,6 +77,7 @@ input first if you need to re-run.
 import torch
 
 from vllm.triton_utils import tl, triton
+from vllm.activations_extractor.toggle_registry import AppBitMixin
 
 
 @triton.jit
@@ -86,6 +87,10 @@ def moe_router_logit_steer_kernel(
     input_map_ptr,      # (max_tokens,) int32 — 0 = pass row through
     n_valid_ptr,        # (1,) int32 — number of real rows this pass
     eps,                # fp32 scalar (default 0.01)
+    app_mask_ptr,       # (max_tokens, N_WORDS) int64 per-request app mask
+    app_mask_stride,    # N_WORDS (0 = ungated)
+    app_word,
+    app_bitmask,
     NUM_EXPERTS: tl.constexpr,
     BLOCK_E:     tl.constexpr,   # next_power_of_2(NUM_EXPERTS)
 ):
@@ -95,6 +100,11 @@ def moe_router_logit_steer_kernel(
     if row >= n_valid:
         return
     if tl.load(input_map_ptr + row) == 0:
+        return
+
+    # Per-request gate (after the n_valid check: the grid is max_tokens).
+    bits = tl.load(app_mask_ptr + row * app_mask_stride + app_word)
+    if (bits & app_bitmask) == 0:
         return
 
     e  = tl.arange(0, BLOCK_E)
@@ -132,7 +142,7 @@ def moe_router_logit_steer_kernel(
     tl.store(logits_ptr + row_off + e, out.to(x_raw.dtype), mask=em)
 
 
-class MoERouterLogitSteerer(torch.nn.Module):
+class MoERouterLogitSteerer(AppBitMixin, torch.nn.Module):
     """
     nn.Module wrapper around `moe_router_logit_steer_kernel`.
 
@@ -199,6 +209,7 @@ class MoERouterLogitSteerer(torch.nn.Module):
         # Read directly by the kernel each forward; CUDA-graph stable.
         self.register_parameter('input_map',
             torch.nn.Parameter(input_map, requires_grad=False))
+        self._init_app_bit(self.weights.device)
 
     def load_weights(self, weights: torch.Tensor) -> None:
         """Copy per-expert sign vector into the pre-allocated buffer.
@@ -248,6 +259,7 @@ class MoERouterLogitSteerer(torch.nn.Module):
         moe_router_logit_steer_kernel[(self.max_tokens,)](
             logits, self.weights, self.input_map, n_valid_buf,
             self.eps,
+            *self._gate_args(),
             NUM_EXPERTS=self.num_experts,
             BLOCK_E=self._block_e,
         )
@@ -259,3 +271,89 @@ class MoERouterLogitSteerer(torch.nn.Module):
         n_valid_buf: torch.Tensor,
     ) -> torch.Tensor:
         return self(logits, n_valid_buf)
+
+
+class MoERouterLogitSteererLayers(AppBitMixin, torch.nn.Module):
+    """
+    One instance spanning every MoE layer: same kernel as
+    `MoERouterLogitSteerer`, but owns the full `weights[num_layers, num_experts]`
+    sign tensor and selects the layer's row at run time (`run(logits, layer_idx)`,
+    the per-layer xmix install shape, like ITIHeadSparseAdder).
+
+    `n_valid_buf` is held by the instance because the xmix hook dispatcher
+    (make_hook) passes only the activation; the site's own row count is dropped.
+
+    Args:
+        num_layers:  number of decoder layers (rows of `weights`).
+        num_experts: number of experts per layer (columns of `weights`).
+        max_tokens:  kernel grid size and `input_map` length.
+        weights:     (num_layers, num_experts) int32 signs in {-1, 0, +1}.
+        n_valid_buf: (1,) int32 GPU tensor; number of real rows per pass.
+                     Caller-owned, address-stable for CUDA graph.
+        input_map:   optional (max_tokens,) int32 per-row gate (0 = pass through).
+                     If None, allocated as zeros on `device`.
+        eps:         offset added/subtracted from the row max/min.
+        device:      device used to zero-allocate `input_map` if it is not passed.
+    """
+
+    def __init__(
+        self,
+        num_layers:  int,
+        num_experts: int,
+        max_tokens:  int,
+        weights:     torch.Tensor,
+        n_valid_buf: torch.Tensor,
+        input_map:   torch.Tensor | None = None,
+        eps:         float = 0.01,
+        device:      str = "cuda",
+    ):
+        super().__init__()
+        assert num_layers  >= 1
+        assert num_experts >= 1
+        assert max_tokens  >= 1
+
+        assert weights.shape == (num_layers, num_experts), \
+            f"weights shape {weights.shape} must be ({num_layers}, {num_experts})"
+        assert weights.dtype == torch.int32, \
+            f"weights dtype {weights.dtype} must be torch.int32"
+        assert weights.is_contiguous(), "weights must be contiguous"
+        assert n_valid_buf.shape == (1,) and n_valid_buf.dtype == torch.int32, \
+            f"n_valid_buf must be (1,) int32, got {n_valid_buf.shape} {n_valid_buf.dtype}"
+
+        if input_map is None:
+            input_map = torch.zeros(max_tokens, dtype=torch.int32, device=device)
+        else:
+            assert input_map.shape == (max_tokens,), \
+                f"input_map shape {input_map.shape} must be ({max_tokens},)"
+            assert input_map.dtype == torch.int32, \
+                f"input_map dtype {input_map.dtype} must be torch.int32"
+
+        self.num_layers  = num_layers
+        self.num_experts = num_experts
+        self.max_tokens  = max_tokens
+        self.eps         = float(eps)
+        self._block_e    = triton.next_power_of_2(num_experts)
+
+        self.register_parameter('weights',
+            torch.nn.Parameter(weights, requires_grad=False))
+        self.register_parameter('input_map',
+            torch.nn.Parameter(input_map, requires_grad=False))
+        # Caller-owned row count; plain attribute (the kernel runs inside the
+        # opaque vllm::app_hook body, so Dynamo never sees it).
+        self.n_valid_buf = n_valid_buf
+        self._init_app_bit(self.weights.device)
+
+    def forward(self, logits: torch.Tensor, layer_idx: int) -> torch.Tensor:
+        # weights[layer_idx] is a fixed-offset view of a persistent buffer:
+        # same address at capture and replay.
+        moe_router_logit_steer_kernel[(self.max_tokens,)](
+            logits, self.weights[layer_idx], self.input_map, self.n_valid_buf,
+            self.eps,
+            *self._gate_args(),
+            NUM_EXPERTS=self.num_experts,
+            BLOCK_E=self._block_e,
+        )
+        return logits
+
+    def run(self, logits: torch.Tensor, layer_idx: int) -> torch.Tensor:
+        return self(logits, layer_idx)

@@ -323,6 +323,10 @@ class LLMEngine:
     def reset_prefix_cache(self):
         self.engine_core.reset_prefix_cache()
 
+    def set_app_memory(self, app_key: str, enabled: bool) -> dict:
+        """XMIX_MEM_TOGGLE: toggle an app's kernels and memory."""
+        return self.engine_core.set_app_memory(app_key, enabled)
+
     def sleep(self, level: int = 1):
         self.engine_core.sleep(level)
 

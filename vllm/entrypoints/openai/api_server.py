@@ -393,6 +393,131 @@ async def get_server_load_metrics(request: Request):
     # - /v2/rerank
     return JSONResponse(content={"server_load": request.app.state.server_load_metrics})
 
+@router.post("/v1/custom_kernel_disable")
+async def activate_custom_logic(raw_request: Request) -> JSONResponse:
+    """Toggle a CUDA-graph kernel node on or off.
+
+    The model runner lives in a separate worker process, so the request is
+    forwarded via ``collective_rpc`` to every worker. The toggle only records
+    the desired state; it is applied on the next graph replay (the next
+    generation request), since CUDA-graph node edits must happen inside a
+    forward pass where the captured graph exec is valid.
+
+    Body: ``{"kernel_name": str, "action": "enable"|"disable", "layer": int}``.
+    ``layer`` defaults to ``-1`` (all layers).
+
+    Prefix cache: a toggle of a write app (any name resolving to an app that
+    holds a vllm_xargs.apps selection bit) is mirrored into the KV block
+    hash, so blocks computed under the old state simply stop matching and
+    the vanilla prefix stays warm; toggling back restores the old hashes.
+    A per-layer toggle gives the app its own "partial" key variant until a
+    ``layer: -1`` toggle. ``"reset_cache": true`` drops the whole prefix
+    cache afterwards and is only needed for raw kernel names or read-only
+    apps (not in the hash) whose outputs must be recomputed. Known gap: a
+    toggle landing while a request is mid chunked-prefill leaves that
+    request's later chunks computed under the new state with the old hash.
+    """
+    try:
+        body = await raw_request.json()
+    except json.JSONDecodeError as e:
+        raise HTTPException(
+            status_code=HTTPStatus.BAD_REQUEST.value,
+            detail=f"JSON decode error: {e}",
+        ) from e
+
+    kernel_name = body.get("kernel_name")
+    if not kernel_name:
+        raise HTTPException(
+            status_code=HTTPStatus.BAD_REQUEST.value,
+            detail="Missing 'kernel_name' in request body",
+        )
+
+    action = body.get("action", "disable")
+    if isinstance(action, str):
+        action_enabled = action.lower() == "enable"
+    else:
+        action_enabled = bool(action)
+    layer = int(body.get("layer", -1))
+    # XMIX_MEM_TOGGLE: "memory": true also releases/reclaims the app's GPU
+    # memory (server must run with XMIX_MEM_TOGGLE=1). "workers_only" skips
+    # the engine-side KV tail resize (bisect aid).
+    memory = body.get("memory", False)
+    reset_cache = bool(body.get("reset_cache", False))
+
+    try:
+        if memory == "workers_only":
+            results = await engine_client(raw_request).collective_rpc(
+                "toggle_app_memory", args=(kernel_name, action_enabled))
+        elif memory:
+            results = await engine_client(raw_request).set_app_memory(
+                kernel_name, action_enabled)
+        else:
+            results = await engine_client(raw_request).collective_rpc(
+                "set_kernel_toggle",
+                args=(kernel_name, action_enabled, layer),
+            )
+        if reset_cache:
+            await engine_client(raw_request).reset_prefix_cache()
+    except Exception as err:  # pragma: no cover - defensive
+        logger.exception("Failed to toggle kernel")
+        return JSONResponse(
+            content={"error": f"Failed to toggle kernel: {err}"},
+            status_code=HTTPStatus.INTERNAL_SERVER_ERROR.value,
+        )
+
+    return JSONResponse(
+        content={
+            "status": "ok",
+            "kernel_name": kernel_name,
+            "action": "enable" if action_enabled else "disable",
+            "layer": layer,
+            "reset_cache": reset_cache,
+            "results": results,
+        }
+    )
+
+@router.post("/v1/probe_dump")
+async def dump_probe_buffers(raw_request: Request) -> JSONResponse:
+    """Debug aid, enabled only with XMIX_PROBE_DUMP=1 in the server's env:
+    save read-probe buffers from every worker to disk (see
+    Worker.dump_probe_buffers), forwarded via ``collective_rpc`` like the
+    kernel toggle above. Off by default; a regular run is unaffected.
+
+    Body: ``{"n_tokens": int, "path": str, "names": [str] (optional)}``; each
+    rank writes ``<path>.rank<r>.pt``. Returns the filenames and each rank's
+    distinct heads_seen values per probe.
+    """
+    if os.environ.get("XMIX_PROBE_DUMP", "0") != "1":
+        raise HTTPException(
+            status_code=HTTPStatus.FORBIDDEN.value,
+            detail="probe dump disabled; start the server with XMIX_PROBE_DUMP=1",
+        )
+    try:
+        body = await raw_request.json()
+    except json.JSONDecodeError as e:
+        raise HTTPException(
+            status_code=HTTPStatus.BAD_REQUEST.value,
+            detail=f"JSON decode error: {e}",
+        ) from e
+    n_tokens = body.get("n_tokens")
+    path = body.get("path")
+    if not n_tokens or not path:
+        raise HTTPException(
+            status_code=HTTPStatus.BAD_REQUEST.value,
+            detail="Body needs 'n_tokens' (int) and 'path' (str)",
+        )
+    try:
+        results = await engine_client(raw_request).collective_rpc(
+            "dump_probe_buffers",
+            args=(int(n_tokens), path, body.get("names")),
+        )
+    except Exception as err:  # pragma: no cover - defensive
+        logger.exception("Failed to dump probe buffers")
+        return JSONResponse(
+            content={"error": f"Failed to dump probe buffers: {err}"},
+            status_code=HTTPStatus.INTERNAL_SERVER_ERROR.value,
+        )
+    return JSONResponse(content={"status": "ok", "results": results})
 
 @router.post("/pause")
 async def pause_generation(
@@ -1802,6 +1927,15 @@ async def init_app_state(
 
     supported_tasks = await engine_client.get_supported_tasks()
     logger.info("Supported tasks: %s", supported_tasks)
+
+    # xMIx: apps register their selection bits in the workers during the
+    # engine's warm-up dummy runs (already done here). Fetch the names once so
+    # Processor._validate_params can reject unknown vllm_xargs.apps with a 400.
+    from vllm.activations_extractor.toggle_registry import set_known_app_names
+    app_names_per_rank = await engine_client.collective_rpc("get_app_names")
+    set_known_app_names(app_names_per_rank[0] if app_names_per_rank else [])
+    logger.info("xMIx selectable apps: %s",
+                app_names_per_rank[0] if app_names_per_rank else [])
 
     resolved_chat_template = await process_chat_template(
         args.chat_template, engine_client, vllm_config.model_config

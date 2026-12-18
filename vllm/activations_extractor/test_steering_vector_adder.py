@@ -5,6 +5,13 @@
 Tests for SteeringVectorAdder and add_scaled_summed_vectors_kernel
 in write_activations.py.
 
+Current API: everything is keyed by the row index of x directly. A row is
+steered when ``input_map[row] != 0`` and ``row < n_valid``, where
+``input_map`` is the op's own gate buffer (written by a condition kernel in
+production) and ``n_valid`` is a caller-owned (1,) int32 GPU tensor passed
+to ``forward``. ``scales`` / ``vec_indices`` / ``n_vecs_per_token`` are
+indexed by that same row.
+
 Run with:
     pytest vllm/activations_extractor/test_steering_vector_adder.py -v
 """
@@ -31,31 +38,36 @@ def make_adder(
     return SteeringVectorAdder(r, scales, vec_indices, n_vecs_per_token)
 
 
-def set_active_tokens(adder: SteeringVectorAdder, indices: list[int]) -> None:
-    """Manually populate token_indices / n_valid_buf (normally done by EOLTokenDetector)."""
-    n = len(indices)
-    adder.token_indices[:n].copy_(
-        torch.tensor(indices, dtype=torch.int32, device="cuda")
-    )
-    adder.n_valid_buf.fill_(n)
+def set_active_rows(adder: SteeringVectorAdder, rows: list[int]) -> torch.Tensor:
+    """Mark `rows` in the op's input_map gate (normally done by a condition
+    kernel) and return an n_valid tensor covering them."""
+    adder.input_map.zero_()
+    for row in rows:
+        adder.input_map[row] = 1
+    n_valid = (max(rows) + 1) if rows else 0
+    return torch.tensor([n_valid], dtype=torch.int32, device="cuda")
+
+
+def run(adder: SteeringVectorAdder, x: torch.Tensor, n_valid: torch.Tensor) -> torch.Tensor:
+    return adder(x, n_valid)
 
 
 def reference_steer(
-    x:               torch.Tensor,   # (n_rows, hidden_size)
-    r:               torch.Tensor,   # (max_vecs, hidden_size)
-    scales:          torch.Tensor,   # (max_tokens, max_vecs) float32
-    token_indices:   list[int],
-    vec_indices:     torch.Tensor,   # (max_tokens, max_vecs) int32
-    n_vecs_per_token: torch.Tensor,  # (max_tokens,) int32
+    x:                torch.Tensor,   # (n_rows, hidden_size)
+    r:                torch.Tensor,   # (max_vecs, hidden_size)
+    scales:           torch.Tensor,   # (max_tokens, max_vecs) float32
+    rows:             list[int],
+    vec_indices:      torch.Tensor,   # (max_tokens, max_vecs) int32
+    n_vecs_per_token: torch.Tensor,   # (max_tokens,) int32
 ) -> torch.Tensor:
-    """Pure PyTorch reference: for each selected token add scaled vector sum."""
+    """Pure PyTorch reference: for each steered row add its scaled vector sum."""
     x = x.clone().float()
-    for sel_idx, row in enumerate(token_indices):
-        n_vecs = n_vecs_per_token[sel_idx].item()
+    for row in rows:
+        n_vecs = n_vecs_per_token[row].item()
         combined = torch.zeros(x.shape[-1], device=x.device, dtype=torch.float32)
         for v in range(n_vecs):
-            scale   = scales[sel_idx, v].item()
-            vec_idx = vec_indices[sel_idx, v].item()
+            scale   = scales[row, v].item()
+            vec_idx = vec_indices[row, v].item()
             combined += scale * r[vec_idx].float()
         x[row] += combined
     return x
@@ -85,12 +97,12 @@ class TestKernelCorrectness:
         adder.load_vectors(r)
         adder.load_scales(scales)
         adder.load_vec_indices(vi, nvpt)
-        set_active_tokens(adder, list(range(n_tokens)))
+        n_valid = set_active_rows(adder, list(range(n_tokens)))
 
         x     = torch.randn(n_tokens, hidden_size, device="cuda", dtype=torch.float32)
         x_ref = reference_steer(x, r, scales, list(range(n_tokens)), vi, nvpt)
 
-        adder.run(x)
+        run(adder, x, n_valid)
 
         torch.testing.assert_close(x.float(), x_ref, atol=1e-4, rtol=1e-4,
             msg=f"Mismatch for n_tokens={n_tokens}, hidden={hidden_size}")
@@ -108,11 +120,11 @@ class TestKernelCorrectness:
         adder.load_vectors(r)
         adder.load_scales(scales)
         adder.load_vec_indices(vi, nvpt)
-        set_active_tokens(adder, list(range(n_tok)))
+        n_valid = set_active_rows(adder, list(range(n_tok)))
 
         x     = torch.zeros(n_tok, hidden, device="cuda", dtype=torch.float32)
         x_ref = reference_steer(x, r, scales, list(range(n_tok)), vi, nvpt)
-        adder.run(x)
+        run(adder, x, n_valid)
 
         torch.testing.assert_close(x.float(), x_ref, atol=1e-4, rtol=1e-4)
 
@@ -129,10 +141,10 @@ class TestKernelCorrectness:
         adder.load_vectors(r)
         adder.load_scales(scales)
         adder.load_vec_indices(vi, nvpt)
-        set_active_tokens(adder, list(range(n_tok)))
+        n_valid = set_active_rows(adder, list(range(n_tok)))
 
         x = torch.zeros(n_tok, hidden, device="cuda", dtype=torch.float32)
-        adder.run(x)
+        run(adder, x, n_valid)
 
         # x was 0, r=1, scale=-1 → result should be -1 everywhere
         torch.testing.assert_close(x, torch.full_like(x, -1.0), atol=1e-5, rtol=0)
@@ -155,11 +167,11 @@ class TestNVecsPerToken:
         adder.load_vectors(r)
         adder.load_scales(scales)
         adder.load_vec_indices(vi, nvpt)
-        set_active_tokens(adder, list(range(n_tok)))
+        n_valid = set_active_rows(adder, list(range(n_tok)))
 
         x        = torch.randn(n_tok, hidden, device="cuda", dtype=torch.float32)
         x_before = x.clone()
-        adder.run(x)
+        run(adder, x, n_valid)
 
         torch.testing.assert_close(x, x_before,
             msg="Tokens with n_vecs=0 must not be modified")
@@ -177,10 +189,10 @@ class TestNVecsPerToken:
         adder.load_vectors(r)
         adder.load_scales(scales)
         adder.load_vec_indices(vi, nvpt)
-        set_active_tokens(adder, list(range(n_tok)))
+        n_valid = set_active_rows(adder, list(range(n_tok)))
 
         x = torch.zeros(n_tok, hidden, device="cuda", dtype=torch.float32)
-        adder.run(x)
+        run(adder, x, n_valid)
 
         # scale=2, r[0]=e_0 (first basis vector), so x[:,0] should be 2, rest 0
         expected = torch.zeros_like(x)
@@ -201,10 +213,10 @@ class TestNVecsPerToken:
         adder.load_vectors(r)
         adder.load_scales(scales)
         adder.load_vec_indices(vi, nvpt)
-        set_active_tokens(adder, list(range(n_tok)))
+        n_valid = set_active_rows(adder, list(range(n_tok)))
 
         x = torch.zeros(n_tok, hidden, device="cuda", dtype=torch.float32)
-        adder.run(x)
+        run(adder, x, n_valid)
 
         # Steered tokens (0, 2) should be all-ones; unsteered (1, 3) should be zero
         torch.testing.assert_close(x[0], torch.ones(hidden, device="cuda"), atol=1e-5, rtol=0)
@@ -213,12 +225,12 @@ class TestNVecsPerToken:
         torch.testing.assert_close(x[3], torch.zeros(hidden, device="cuda"), atol=1e-5, rtol=0)
 
 
-# ── n_valid_buf gates which tokens are processed ─────────────────────────────
+# ── n_valid gates which rows are processed ───────────────────────────────────
 
 class TestNValidBuf:
 
     def test_n_valid_zero_leaves_x_unchanged(self):
-        """n_valid_buf=0 → no tokens processed, x must be untouched."""
+        """n_valid=0 → no rows processed, x must be untouched."""
         hidden, max_vecs, n_tok = 64, 1, 4
         adder = make_adder(max_vecs=max_vecs, hidden_size=hidden, max_tokens=n_tok)
 
@@ -228,21 +240,19 @@ class TestNValidBuf:
             torch.zeros(n_tok, max_vecs, device="cuda", dtype=torch.int32),
             torch.ones(n_tok,            device="cuda", dtype=torch.int32),
         )
-        # Set token_indices but leave n_valid_buf = 0
-        adder.token_indices[:n_tok].copy_(
-            torch.arange(n_tok, dtype=torch.int32, device="cuda")
-        )
-        adder.n_valid_buf.fill_(0)
+        # Gate every row but pass n_valid = 0
+        set_active_rows(adder, list(range(n_tok)))
+        n_valid = torch.zeros(1, dtype=torch.int32, device="cuda")
 
         x        = torch.randn(n_tok, hidden, device="cuda", dtype=torch.float32)
         x_before = x.clone()
-        adder.run(x)
+        run(adder, x, n_valid)
 
         torch.testing.assert_close(x, x_before,
-            msg="n_valid_buf=0 must leave x completely unchanged")
+            msg="n_valid=0 must leave x completely unchanged")
 
     def test_only_n_valid_tokens_processed(self):
-        """Only the first n_valid entries in token_indices should be steered."""
+        """Only rows below n_valid should be steered, even if gated."""
         hidden, max_vecs, n_tok = 64, 1, 4
         adder = make_adder(max_vecs=max_vecs, hidden_size=hidden, max_tokens=n_tok)
 
@@ -255,15 +265,12 @@ class TestNValidBuf:
         adder.load_scales(scales)
         adder.load_vec_indices(vi, nvpt)
 
-        # Only activate the first 2 tokens out of 4
-        adder.token_indices[:n_tok].copy_(
-            torch.arange(n_tok, dtype=torch.int32, device="cuda")
-        )
-        adder.n_valid_buf.fill_(2)
+        # Gate all 4 rows but only the first 2 are "real" this pass
+        set_active_rows(adder, list(range(n_tok)))
+        n_valid = torch.tensor([2], dtype=torch.int32, device="cuda")
 
         x        = torch.zeros(n_tok, hidden, device="cuda", dtype=torch.float32)
-        x_before = x.clone()
-        adder.run(x)
+        run(adder, x, n_valid)
 
         # Rows 0 and 1 steered → all ones; rows 2 and 3 untouched → all zeros
         torch.testing.assert_close(x[0], torch.ones(hidden,  device="cuda"), atol=1e-5, rtol=0)
@@ -272,30 +279,34 @@ class TestNValidBuf:
         torch.testing.assert_close(x[3], torch.zeros(hidden, device="cuda"), atol=1e-5, rtol=0)
 
 
-# ── unselected rows are never modified ────────────────────────────────────────
+# ── ungated rows are never modified ───────────────────────────────────────────
 
 class TestUnselectedRowsUnchanged:
 
     def test_unselected_rows_not_modified(self):
-        """Rows not listed in token_indices must be bit-identical after forward()."""
+        """Rows with input_map == 0 must be bit-identical after forward()."""
         hidden, max_vecs = 64, 1
-        n_rows, n_steer  = 10, 3
-        adder = make_adder(max_vecs=max_vecs, hidden_size=hidden, max_tokens=n_steer)
+        n_rows = 10
+        adder = make_adder(max_vecs=max_vecs, hidden_size=hidden, max_tokens=n_rows)
 
         adder.load_vectors(torch.ones(max_vecs, hidden, device="cuda"))
-        adder.load_scales(torch.ones(n_steer, max_vecs, device="cuda", dtype=torch.float32))
+        adder.load_scales(torch.ones(n_rows, max_vecs, device="cuda", dtype=torch.float32))
         adder.load_vec_indices(
-            torch.zeros(n_steer, max_vecs, device="cuda", dtype=torch.int32),
-            torch.ones(n_steer,            device="cuda", dtype=torch.int32),
+            torch.zeros(n_rows, max_vecs, device="cuda", dtype=torch.int32),
+            torch.ones(n_rows,            device="cuda", dtype=torch.int32),
         )
         steer_rows = [0, 4, 7]
-        set_active_tokens(adder, steer_rows)
+        n_valid = set_active_rows(adder, steer_rows)
 
         x        = torch.randn(n_rows, hidden, device="cuda", dtype=torch.float32)
         x_before = x.clone()
-        adder.run(x)
+        run(adder, x, n_valid)
 
         for row in range(n_rows):
             if row not in steer_rows:
                 torch.testing.assert_close(x[row], x_before[row],
                     msg=f"Row {row} was modified but should be untouched")
+            else:
+                torch.testing.assert_close(x[row], x_before[row] + 1.0,
+                    atol=1e-5, rtol=0,
+                    msg=f"Row {row} is gated on but was not steered")

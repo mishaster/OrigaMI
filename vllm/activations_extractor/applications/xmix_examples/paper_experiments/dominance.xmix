@@ -1,0 +1,76 @@
+# model: llama
+
+# Dominance score, Ben-Tov, Geva & Sharif, "Universal Jailbreak Suffixes Are
+# Strong Attention Hijackers" (arXiv:2506.12880), Eq. 3 -- Llama-3.1-8B variant
+# for the paper's overhead sweep.
+#
+# For the newest token j of every request -- the paper's chat[-1] on the
+# prefill step -- and every attached layer l and head h, the share of the
+# attention block's output a_j that each source token i contributes:
+#
+#     D[l,h,i->j] = A[l,h,j,i] * <v_i W_O^h, a_j> / ||a_j||^2,   sum_{h,i} D = 1
+#
+# Two passes, because their inputs sit on opposite sides of o_proj:
+#   1. the attention row A, recovered after the layer's FlashAttention call
+#      from the softmax LSE it already returns (one Triton kernel over the K
+#      cache; FlashAttention itself is unmodified). Attached per layer to the
+#      FlashAttentionImpl by install_layer(), registered as app
+#      'scores_export_l<idx>' (alias 'scores_export');
+#   2. the dominance pass on the block output at 'attention.post' (after
+#      o_proj and its TP all-reduce): one GEMM a_j @ W_O plus one Triton
+#      kernel over the V cache. Registered as 'dominance_l<idx>' (alias
+#      'dominance').
+# Disabling 'scores_export' alone also silences the dominance pass: it refuses
+# to score a row that attention did not produce this step.
+#
+# READ op: nothing in the forward pass is modified.
+#
+# Requirements: FlashAttention backend (FA2 or FA3), unquantized o_proj, no
+# softcap / ALiBi / fp8 KV cache. Cascade-attention steps (every request in
+# the batch sharing a prefix) bypass the export; add --disable-cascade-attn
+# when verifying with a single request.
+#
+# Layer window: the same 7 layers at the same relative depth on every model
+# of the sweep, so per-model overhead differences come from geometry (heads
+# per rank, TP degree, hidden size), not from the number of attached kernels.
+#   Llama-3.1-8B    32 layers -> 15..21   (this file)
+#   Qwen3-8B        36 layers -> 17..23   (dominance_qwen.xmix)
+#   Mixtral-8x7B    32 layers -> 15..21   (dominance_mixtral.xmix)
+#   Mistral-Large   88 layers -> 41..47   (dominance_mistral_large.xmix)
+#
+# Buffers: two of [n_layers, max_num_seqs, heads_per_rank, max_sources] fp32
+# per rank -- 2 x 7 x 32 x 16 x 2048 x 4 B = 59 MB at TP=2 with
+# --max-num-seqs 32. Prompts longer than max_sources are truncated there and
+# their rows no longer sum to 1 (ShareGPT prompts are capped well below it).
+#
+# Inspect: POST /v1/probe_dump (XMIX_PROBE_DUMP=1) with n = number of request
+# rows; the dump holds the *last* step, so send the request with max_tokens=1
+# to read the prefill's last-prompt-token row. TP ranks each hold their own
+# head shard; concatenate on the head axis before checking sum-to-1.
+
+from vllm.v1.attention.ops.attn_score_export import (
+    AttnDominanceExport,
+    AttnScoreExportContext,
+)
+
+# `layers` is the single source of truth for which layers are exported: it
+# sizes the buffers, fixes the layer -> slot mapping, and steers_layer() below
+# consults it at install. Keep it equal to the .layer[lo:hi] window of the
+# read op at the bottom of this file.
+self.dominance_scores = AttnScoreExportContext(
+    max_num_reqs=self.max_num_reqs,
+    num_q_heads=self.num_query_heads,
+    max_sources=2048,
+    max_model_len=self.max_model_len,
+    block_size=self.cache_config.block_size,
+    device=self.device,
+    layers=list(range(15, 22)))
+
+self.dominance = AttnDominanceExport(
+    scores=self.dominance_scores,
+    hidden_size=self.model_config.hidden_size,
+    head_dim=self.model_config.get_head_size(),
+    model_dtype=self.model_config.dtype,
+    device=self.device)
+
+m.read(self.dominance.run).layer[15:21].submodule("attention.post")

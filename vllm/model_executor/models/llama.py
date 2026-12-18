@@ -25,17 +25,18 @@
 """Inference-only LLaMA model compatible with HuggingFace weights."""
 
 from collections.abc import Iterable
+from functools import partialmethod
 from itertools import islice
 
 import torch
 from torch import nn
 from transformers import LlamaConfig
 
+from vllm.activations_extractor.toggle_registry import chain_hook
 from vllm.activations_extractor.write_activations import at_least_half_positive,conditional_add_vector_to_activations
 from vllm.activations_extractor.write_activations import (add_vector_to_activations,
     subtract_refusal_projection,
-    add_scaled_summed_vectors_per_token,
-    EOLTokenDetector    
+    EOLTokenDetector
 )
 from vllm.utils.look_for_eol_func import EOL_TENSOR
 
@@ -75,7 +76,7 @@ from .utils import (
     maybe_prefix,
 )
 
-# Misha change - START
+# xMIx change - START
 import triton
 import triton.language as tl
 import torch
@@ -169,7 +170,7 @@ def graph_safe_copy(src_tensor, dest_buffer):
         n_elements,        # The "dynamic" size (Constant during graph capture)
         BLOCK_SIZE=1024,
     )
-# Misha change - END
+# xMIx change - END
 
 class LlamaMLP(nn.Module):
     def __init__(
@@ -326,6 +327,76 @@ class LlamaAttention(nn.Module):
             prefix=f"{prefix}.attn",
         )
 
+        # xMIx 'attention.pre_o_proj' hook point. Unlike the decoder-layer hooks,
+        # these live on the attention module because the activation they see —
+        # the per-head attention output — exists only inside this forward.
+        # Every hook slot is a chain so apps compose: the forward runs all read
+        # hooks, then all write hooks, in install order. Setters go through
+        # chain_hook, which drops a re-install of the same app (the xmix install
+        # block re-runs on every _dummy_run), so the chain is identical on every
+        # eager and captured forward — cudagraph-safe.
+        self.pre_o_proj_read_hooks = []
+        self.pre_o_proj_write_hooks = []
+
+        # xMIx 'attention.scores' hook point (read-only): sparse softmax rows
+        # of this layer, produced inside self.attn by the recompute kernel in
+        # activations_extractor/attn_scores.py. The hook is handed attn_output
+        # only as an ordering token (it runs after the attention op); the
+        # scores themselves are read from AttnScoresBuffers via closure.
+        self.attn_scores_read_hook = None
+
+        # xMIx q/k/v hook points: 'attention.post_qkv.{q,k,v}' (right after the
+        # qkv split, pre-RoPE) and 'attention.pre_attn.{q,k,v}' (post-RoPE, just
+        # before self.attn). Head-sharded under TP like pre_o_proj; a read probe
+        # that needs every head is wrapped in toggle_registry.full_view at
+        # install. A pre_attn.k/v write lands in the KV cache (self.attn caches
+        # k/v), so it persists for every later token of the sequence.
+        self.qkv_hooks = {
+            point: {"r": [], "w": []}
+            for point in ("post_qkv_q", "post_qkv_k", "post_qkv_v",
+                          "pre_attn_q", "pre_attn_k", "pre_attn_v")
+        }
+
+    def set_pre_o_proj_hook(self, probe: torch.nn.Module, type:str):
+        #assert type in ["r", "w"], "type must be either 'r' or 'w'"
+        if type == "r":
+            chain_hook(self.pre_o_proj_read_hooks, probe)
+        elif type == "w":
+            chain_hook(self.pre_o_proj_write_hooks, probe)
+
+    def set_attn_scores_hook(self, probe: torch.nn.Module, type: str):
+        if type == "r":
+            self.attn_scores_read_hook = probe
+
+    def _set_qkv_hook(self, point: str, probe: torch.nn.Module, type: str):
+        if type in ("r", "w"):
+            chain_hook(self.qkv_hooks[point][type], probe)
+
+    set_post_qkv_q_hook = partialmethod(_set_qkv_hook, "post_qkv_q")
+    set_post_qkv_k_hook = partialmethod(_set_qkv_hook, "post_qkv_k")
+    set_post_qkv_v_hook = partialmethod(_set_qkv_hook, "post_qkv_v")
+    set_pre_attn_q_hook = partialmethod(_set_qkv_hook, "pre_attn_q")
+    set_pre_attn_k_hook = partialmethod(_set_qkv_hook, "pre_attn_k")
+    set_pre_attn_v_hook = partialmethod(_set_qkv_hook, "pre_attn_v")
+
+    def _run_qkv_hook(self, point: str, x: torch.Tensor) -> torch.Tensor:
+        hooks = self.qkv_hooks[point]
+        if not hooks["r"] and not hooks["w"]:
+            return x
+        # q/k/v are views into the fused qkv buffer, and app_hook declares that
+        # it mutates its input. torch.compile's functionalization of a mutated
+        # view miscompiles once a second hook targets a view of the same buffer
+        # in one layer: it rebuilds the view on a clone of the wrong tensor and
+        # reads past its end (illegal memory access, layout-dependent). Giving
+        # the hook its own storage sidesteps that; a write hook then edits the
+        # clone, which is what flows on to RoPE / self.attn.
+        x = x.clone()
+        for hook in hooks["r"]:
+            hook(x, self.layer_idx)
+        for hook in hooks["w"]:
+            x = hook(x, self.layer_idx)
+        return x
+
     def _get_llama_4_attn_scale(self, positions: torch.Tensor) -> torch.Tensor:
         # Llama4 scaling
         scaling = 1 + self.llama_4_scaling_beta * torch.log(
@@ -344,11 +415,29 @@ class LlamaAttention(nn.Module):
     ) -> torch.Tensor:
         qkv, _ = self.qkv_proj(hidden_states)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+        # Post-qkv Hook points: (n_tokens, num_heads|num_kv_heads * head_dim).
+        q = self._run_qkv_hook("post_qkv_q", q)
+        k = self._run_qkv_hook("post_qkv_k", k)
+        v = self._run_qkv_hook("post_qkv_v", v)
         q, k = self.rotary_emb(positions, q, k)
         if self.do_llama_4_scaling:
             attn_scale = self._get_llama_4_attn_scale(positions)
             q = (q * attn_scale).to(q.dtype)
+        # Pre-attn Hook points: q/k after RoPE, as self.attn sees them.
+        q = self._run_qkv_hook("pre_attn_q", q)
+        k = self._run_qkv_hook("pre_attn_k", k)
+        v = self._run_qkv_hook("pre_attn_v", v)
         attn_output = self.attn(q, k, v)
+        # Attention-scores Hook point: fires after self.attn has filled this
+        # layer's sparse score buffers (see attn_scores.py).
+        if self.attn_scores_read_hook != None:
+            self.attn_scores_read_hook(attn_output, self.layer_idx)
+        # Pre-o_proj Hook point: per-head attention output,
+        # (n_tokens, num_heads * head_dim), head-sharded under TP.
+        for hook in self.pre_o_proj_read_hooks:
+            hook(attn_output, self.layer_idx)
+        for hook in self.pre_o_proj_write_hooks:
+            attn_output = hook(attn_output, self.layer_idx)
         output, _ = self.o_proj(attn_output)
         return output
 
@@ -402,7 +491,7 @@ class LlamaDecoderLayer(nn.Module):
         #    persistent=True # Optional: don't save to checkpoint
         #)
         #self.register_buffer(
-        #    'misha_activation_buffer',
+        #    'xmix_activation_buffer',
         #    None,
         #    persistent=True # Optional: don't save to checkpoint
         #)
@@ -466,41 +555,40 @@ class LlamaDecoderLayer(nn.Module):
         self.post_attention_layernorm = RMSNorm(
             config.hidden_size, eps=config.rms_norm_eps
         )
-        self.post_norm_pre_attn_read_hook = None
-        self.post_norm_pre_attn_write_hook = None
-        self.post_attn_pre_norm_read_hook = None
-        self.post_attn_pre_norm_write_hook = None
-        self.post_norm_pre_mlp_read_hook = None
-        self.post_norm_pre_mlp_write_hook = None
-        self.post_mlp_read_hook = None
-        self.post_mlp_write_hook = None
-        self.steering_flag = False
+        # Hook chains (see LlamaAttention: read hooks then write hooks, in
+        # install order; chain_hook keeps re-installs idempotent).
+        self.post_norm_pre_attn_read_hooks = []
+        self.post_norm_pre_attn_write_hooks = []
+        self.post_attn_pre_norm_read_hooks = []
+        self.post_attn_pre_norm_write_hooks = []
+        self.post_norm_pre_mlp_read_hooks = []
+        self.post_norm_pre_mlp_write_hooks = []
+        self.post_mlp_read_hooks = []
+        self.post_mlp_write_hooks = []
         # 1. Create an empty graph
-    def set_steering_flag(self, flag: bool):
-        self.steering_flag = flag
     def set_post_mlp_hook(self, probe: torch.nn.Module, type:str):
         #assert (type == 'r' or type == 'w') ,f"Type mismatch: expected r/w, got {type}"
         if type == "r":
-            self.post_mlp_read_hook = probe
+            chain_hook(self.post_mlp_read_hooks, probe)
         elif type == "w":
-            self.post_mlp_write_hook = probe
-    
+            chain_hook(self.post_mlp_write_hooks, probe)
+
     def set_post_attn_pre_norm_hook(self, probe: torch.nn.Module, type:str):
         #assert (type == 'r' or type == 'w') ,f"Type mismatch: expected r/w, got {type}"
         if type == "r":
-            self.post_attn_pre_norm_read_hook = probe
+            chain_hook(self.post_attn_pre_norm_read_hooks, probe)
         elif type == "w":
-            self.post_attn_pre_norm_write_hook = probe
+            chain_hook(self.post_attn_pre_norm_write_hooks, probe)
     def set_post_norm_pre_mlp_hook(self, probe: torch.nn.Module, type:str):
         #assert (type == 'r' or type == 'w') ,f"Type mismatch: expected r/w, got {type}"
         if type == "r":
-            self.post_norm_pre_mlp_read_hook = probe
+            chain_hook(self.post_norm_pre_mlp_read_hooks, probe)
         elif type == "w":
-            self.post_norm_pre_mlp_write_hook = probe
+            chain_hook(self.post_norm_pre_mlp_write_hooks, probe)
 
     def allocate_static_buffer(self, batch_size,dtype,device):
-        if self.misha_activation_buffer is None:
-            self.misha_activation_buffer = torch.zeros(
+        if self.xmix_activation_buffer is None:
+            self.xmix_activation_buffer = torch.zeros(
                 (batch_size, 4096), 
                 dtype=dtype, 
                 #device='cpu'
@@ -537,16 +625,16 @@ class LlamaDecoderLayer(nn.Module):
             hidden_states = self.input_layernorm(hidden_states)
         else:
             hidden_states, residual = self.input_layernorm(hidden_states, residual)
-        if self.post_norm_pre_attn_read_hook != None:
-            r1_out = self.post_norm_pre_attn_read_hook(hidden_states)
-        if self.post_norm_pre_attn_write_hook != None:
-            hidden_states = self.post_norm_pre_attn_write_hook(hidden_states,steering_vectors,steered_tokens_num)
+        for hook in self.post_norm_pre_attn_read_hooks:
+            hook(hidden_states)
+        for hook in self.post_norm_pre_attn_write_hooks:
+            hidden_states = hook(hidden_states,steering_vectors,steered_tokens_num)
         hidden_states = self.self_attn(positions=positions, hidden_states=hidden_states)
         # After Attention Hook point
-        if self.post_attn_pre_norm_read_hook != None:
-            r2_out = self.post_attn_pre_norm_read_hook(hidden_states)
-        if self.post_attn_pre_norm_write_hook != None:
-            hidden_states = self.post_attn_pre_norm_write_hook(hidden_states,steering_vectors,steered_tokens_num)
+        for hook in self.post_attn_pre_norm_read_hooks:
+            hook(hidden_states)
+        for hook in self.post_attn_pre_norm_write_hooks:
+            hidden_states = hook(hidden_states,steering_vectors,steered_tokens_num)
 
         # Fully Connected
         hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
@@ -593,29 +681,29 @@ class LlamaDecoderLayer(nn.Module):
         #if buffer is not None:
         #    getattr(self, f"activations_buffer_{self.self_attn.layer_idx}").narrow(0, 0, current_batch_size).copy_(hidden_states)
             #buffer.narrow(0, 0, current_batch_size).copy_(hidden_states)
-            #print(f"Misha Debug Llama.py - buffer:{buffer}")
+            #print(f"xMIx Debug Llama.py - buffer:{buffer}")
         
         #self.steering_vector[0] = self.steering_vector[0]+1
-        #hidden_states = add_vector_to_activations(hidden_states) #Misha Debug Kernel Call
+        #hidden_states = add_vector_to_activations(hidden_states) #xMIx Debug Kernel Call
         #at_least_half_positive,conditional_add_vector_to_activations
 
         #hidden_states=conditional_add_vector_to_activations(hidden_states,steering_vector,at_least_half_positive,self.cond_buf)
-        #hidden_states = add_vector_to_activations(hidden_states,steering_vector) #Misha Debug Kernel Call
+        #hidden_states = add_vector_to_activations(hidden_states,steering_vector) #xMIx Debug Kernel Call
         #hidden_states = subtract_refusal_projection(hidden_states,steering_vector)        
 
         #hidden_states = torch.ops.vllm.conditional_add_vector_to_activations(hidden_states,self.steering_vector,at_least_half_positive,self.cond_buf)
-        if self.post_norm_pre_mlp_read_hook != None:
-            r3_out = self.post_norm_pre_mlp_read_hook(hidden_states)
-        if self.post_norm_pre_mlp_write_hook != None:
-            hidden_states = self.post_norm_pre_mlp_write_hook(hidden_states,steering_vectors,steered_tokens_num)
+        for hook in self.post_norm_pre_mlp_read_hooks:
+            hook(hidden_states)
+        for hook in self.post_norm_pre_mlp_write_hooks:
+            hidden_states = hook(hidden_states,steering_vectors,steered_tokens_num)
         hidden_states = self.mlp(hidden_states)
         #if self.steering_flag == True:            
         #    hidden_states = add_scaled_summed_vectors_per_token(hidden_states, steering_vectors,scaling_vecs_per_token ,steered_tokens_index_vector,steered_indices_vectors,
         #                    steered_tokens_num, vecs_per_token_num )
-        if self.post_mlp_read_hook != None:
-            r4_out = self.post_mlp_read_hook(hidden_states)
-        if self.post_mlp_write_hook != None:
-            hidden_states = self.post_mlp_write_hook(hidden_states,steering_vectors,steered_tokens_num)
+        for hook in self.post_mlp_read_hooks:
+            hook(hidden_states)
+        for hook in self.post_mlp_write_hooks:
+            hidden_states = hook(hidden_states,steering_vectors,steered_tokens_num)
         #zero_index_tensor = torch.zero(
         #    (batch_size, ), 
         #    dtype=hidden_states.dtype, 
@@ -631,7 +719,7 @@ class LlamaDecoderLayer(nn.Module):
         #hidden_states = subtract_refusal_projection(hidden_states,steering_vector)        
         return hidden_states, residual
         #return hidden_states, residual , tuple([getattr(self, f"activations_buffer_{self.self_attn.layer_idx}"),self.self_attn.layer_idx ])
-        #return hidden_states, residual , self.misha_activation_buffer
+        #return hidden_states, residual , self.xmix_activation_buffer
 
     def get_quant_config(self, vllm_config: VllmConfig) -> QuantizationConfig | None:
         """Get quantization config for this layer. Override in subclasses."""
@@ -696,11 +784,7 @@ class LlamaModel(nn.Module):
         input_ids: torch.Tensor,
         positions: torch.Tensor,
         steering_vectors : torch.Tensor ,
-        steered_tokens_index_vector : torch.Tensor,
         steered_tokens_num : torch.Tensor,
-        steered_indices_vectors : torch.Tensor,
-        vecs_per_token_num : torch.Tensor,
-        scaling_vecs_per_token : torch.Tensor,
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
@@ -728,18 +812,22 @@ class LlamaModel(nn.Module):
             #    self.token_detector(input_ids)
             
             # xmix:anchor model_forward
+            #if idx ==0 and self.token_detector != None:
+                # Opaque op so the eager gate is re-checked every forward;
+                # dispatches to the module registered under "token_detector".
+                #torch.ops.vllm.app_hook(input_ids, "token_detector")
 
             #hidden_states, residual = layer(positions, hidden_states, residual , steering_vectors,steered_tokens_index_vector,steered_tokens_num,steered_indices_vectors,vecs_per_token_num,scaling_vecs_per_token)
             hidden_states, residual = layer(positions, hidden_states, residual , steering_vectors,steered_tokens_num)
             #hidden_states, residual , tmp_activations= layer(positions, hidden_states, residual , steering_vectors,steered_tokens_index_vector,steered_tokens_num,steered_indices_vectors,vecs_per_token_num,scaling_vecs_per_token)
             #hidden_states, residual , tmp_activations = layer(positions, hidden_states, residual)
             #activations.append(tmp_activations[0])
-            #print(f"Misha Debug - GPU:{torch.cuda.current_device()} - layer:{tmp_activations[1]},address:{tmp_activations[0].data_ptr()}")
+            #print(f"xMIx Debug - GPU:{torch.cuda.current_device()} - layer:{tmp_activations[1]},address:{tmp_activations[0].data_ptr()}")
             #hidden_states, residual = layer(positions, hidden_states, residual)
-        #print(f"Misha Debug - GPU:{torch.cuda.current_device()}, len of activations is:{len(activations)}, len(activations[0]:{len(activations[0])})")
-        #Misha debug addition
-        #aux_hidden_states.append(self.misha_activation_buffer_outer)
-        #Misha debug addition end
+        #print(f"xMIx Debug - GPU:{torch.cuda.current_device()}, len of activations is:{len(activations)}, len(activations[0]:{len(activations[0])})")
+        #xMIx debug addition
+        #aux_hidden_states.append(self.xmix_activation_buffer_outer)
+        #xMIx debug addition end
         if not get_pp_group().is_last_rank:
             return IntermediateTensors(
                 {"hidden_states": hidden_states, "residual": residual}
@@ -929,11 +1017,7 @@ class LlamaForCausalLM(
         input_ids: torch.Tensor,
         positions: torch.Tensor,
         steering_vectors : torch.Tensor ,
-        steered_tokens_index_vector : torch.Tensor,
         steered_tokens_num : torch.Tensor,
-        steered_indices_vectors : torch.Tensor,
-        vecs_per_token_num : torch.Tensor,
-        scaling_vecs_per_token : torch.Tensor,
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor | IntermediateTensors:
@@ -942,7 +1026,7 @@ class LlamaForCausalLM(
             #input_ids, positions, intermediate_tensors, inputs_embeds
         #)
         model_output = self.model(
-            input_ids, positions,steering_vectors, steered_tokens_index_vector,steered_tokens_num,steered_indices_vectors,vecs_per_token_num, scaling_vecs_per_token ,
+            input_ids, positions,steering_vectors, steered_tokens_num,
                        intermediate_tensors, inputs_embeds
         )
         return model_output

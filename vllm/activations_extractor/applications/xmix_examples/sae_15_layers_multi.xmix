@@ -1,0 +1,296 @@
+# model: llama
+
+# 15 SAE readers, one per layer (layers 0-14), for the memory-toggle
+# benchmark. Same as sae_multi.xmix, on more layers.
+#
+# Same op as sae.xmix (see the comments there for what the kernel does);
+# this file exists to hold enough app memory that releasing it visibly
+# changes the KV budget. Each instance is ~1.3 GiB reclaimable under
+# `vllm serve` (W_enc + W_dec 1 GiB fp16 at d_sae=65536, plus a
+# max_num_tokens x d_sae fp16 feature buffer), so 15 of them are ~19.5 GiB
+# per rank. That memory is charged against --gpu-memory-utilization, so the
+# server needs roughly --gpu-memory-utilization 0.40 (A100 80 GB) to start with all 15 resident.
+#
+# SAE weights are layer-specific, which is why the construction is spelled
+# out 15 times instead of a loop: the compiler resolves the class of each
+# `self.sae_<L>` from its own assignment, and every instance is its own
+# toggleable app (app_key = attribute name) with its own cuMem pool, so
+# POST /v1/custom_kernel_disable {"kernel_name": "sae_4", "memory": true}
+# releases exactly one of them.
+#
+# The stub weights are random (seed = layer) and only exercise the plumbing;
+# swap build_stub_sae for load_sae to run real checkpoints.
+
+from vllm.activations_extractor.sparse_autoencoder import SparseAutoEncoder
+from vllm.activations_extractor.sae_loader import build_stub_sae
+
+# --- layer 0 ---------------------------------------------------------------
+self.sae_weights_0 = build_stub_sae(
+    d_model=self.model_config.hidden_size,
+    d_sae=65536,
+    activation="relu",
+    seed=0)
+with app_memory_pool("sae_0"):
+    self.sae_0 = SparseAutoEncoder(
+        d_model=self.model_config.hidden_size,
+        d_sae=65536,
+        max_tokens=self.max_num_tokens,
+        activation="relu",
+        dtype=self.model_config.dtype,
+        device=self.device)
+self.sae_0.load_weights(*self.sae_weights_0.tensors)
+del self.sae_weights_0
+
+# --- layer 1 ---------------------------------------------------------------
+self.sae_weights_1 = build_stub_sae(
+    d_model=self.model_config.hidden_size,
+    d_sae=65536,
+    activation="relu",
+    seed=1)
+with app_memory_pool("sae_1"):
+    self.sae_1 = SparseAutoEncoder(
+        d_model=self.model_config.hidden_size,
+        d_sae=65536,
+        max_tokens=self.max_num_tokens,
+        activation="relu",
+        dtype=self.model_config.dtype,
+        device=self.device)
+self.sae_1.load_weights(*self.sae_weights_1.tensors)
+del self.sae_weights_1
+
+# --- layer 2 ---------------------------------------------------------------
+self.sae_weights_2 = build_stub_sae(
+    d_model=self.model_config.hidden_size,
+    d_sae=65536,
+    activation="relu",
+    seed=2)
+with app_memory_pool("sae_2"):
+    self.sae_2 = SparseAutoEncoder(
+        d_model=self.model_config.hidden_size,
+        d_sae=65536,
+        max_tokens=self.max_num_tokens,
+        activation="relu",
+        dtype=self.model_config.dtype,
+        device=self.device)
+self.sae_2.load_weights(*self.sae_weights_2.tensors)
+del self.sae_weights_2
+
+# --- layer 3 ---------------------------------------------------------------
+self.sae_weights_3 = build_stub_sae(
+    d_model=self.model_config.hidden_size,
+    d_sae=65536,
+    activation="relu",
+    seed=3)
+with app_memory_pool("sae_3"):
+    self.sae_3 = SparseAutoEncoder(
+        d_model=self.model_config.hidden_size,
+        d_sae=65536,
+        max_tokens=self.max_num_tokens,
+        activation="relu",
+        dtype=self.model_config.dtype,
+        device=self.device)
+self.sae_3.load_weights(*self.sae_weights_3.tensors)
+del self.sae_weights_3
+
+# --- layer 4 ---------------------------------------------------------------
+self.sae_weights_4 = build_stub_sae(
+    d_model=self.model_config.hidden_size,
+    d_sae=65536,
+    activation="relu",
+    seed=4)
+with app_memory_pool("sae_4"):
+    self.sae_4 = SparseAutoEncoder(
+        d_model=self.model_config.hidden_size,
+        d_sae=65536,
+        max_tokens=self.max_num_tokens,
+        activation="relu",
+        dtype=self.model_config.dtype,
+        device=self.device)
+self.sae_4.load_weights(*self.sae_weights_4.tensors)
+del self.sae_weights_4
+
+# --- layer 5 ---------------------------------------------------------------
+self.sae_weights_5 = build_stub_sae(
+    d_model=self.model_config.hidden_size,
+    d_sae=65536,
+    activation="relu",
+    seed=5)
+with app_memory_pool("sae_5"):
+    self.sae_5 = SparseAutoEncoder(
+        d_model=self.model_config.hidden_size,
+        d_sae=65536,
+        max_tokens=self.max_num_tokens,
+        activation="relu",
+        dtype=self.model_config.dtype,
+        device=self.device)
+self.sae_5.load_weights(*self.sae_weights_5.tensors)
+del self.sae_weights_5
+
+# --- layer 6 ---------------------------------------------------------------
+self.sae_weights_6 = build_stub_sae(
+    d_model=self.model_config.hidden_size,
+    d_sae=65536,
+    activation="relu",
+    seed=6)
+with app_memory_pool("sae_6"):
+    self.sae_6 = SparseAutoEncoder(
+        d_model=self.model_config.hidden_size,
+        d_sae=65536,
+        max_tokens=self.max_num_tokens,
+        activation="relu",
+        dtype=self.model_config.dtype,
+        device=self.device)
+self.sae_6.load_weights(*self.sae_weights_6.tensors)
+del self.sae_weights_6
+
+# --- layer 7 ---------------------------------------------------------------
+self.sae_weights_7 = build_stub_sae(
+    d_model=self.model_config.hidden_size,
+    d_sae=65536,
+    activation="relu",
+    seed=7)
+with app_memory_pool("sae_7"):
+    self.sae_7 = SparseAutoEncoder(
+        d_model=self.model_config.hidden_size,
+        d_sae=65536,
+        max_tokens=self.max_num_tokens,
+        activation="relu",
+        dtype=self.model_config.dtype,
+        device=self.device)
+self.sae_7.load_weights(*self.sae_weights_7.tensors)
+del self.sae_weights_7
+
+# --- layer 8 ---------------------------------------------------------------
+self.sae_weights_8 = build_stub_sae(
+    d_model=self.model_config.hidden_size,
+    d_sae=65536,
+    activation="relu",
+    seed=8)
+with app_memory_pool("sae_8"):
+    self.sae_8 = SparseAutoEncoder(
+        d_model=self.model_config.hidden_size,
+        d_sae=65536,
+        max_tokens=self.max_num_tokens,
+        activation="relu",
+        dtype=self.model_config.dtype,
+        device=self.device)
+self.sae_8.load_weights(*self.sae_weights_8.tensors)
+del self.sae_weights_8
+
+# --- layer 9 ---------------------------------------------------------------
+self.sae_weights_9 = build_stub_sae(
+    d_model=self.model_config.hidden_size,
+    d_sae=65536,
+    activation="relu",
+    seed=9)
+with app_memory_pool("sae_9"):
+    self.sae_9 = SparseAutoEncoder(
+        d_model=self.model_config.hidden_size,
+        d_sae=65536,
+        max_tokens=self.max_num_tokens,
+        activation="relu",
+        dtype=self.model_config.dtype,
+        device=self.device)
+self.sae_9.load_weights(*self.sae_weights_9.tensors)
+del self.sae_weights_9
+
+# --- layer 10 --------------------------------------------------------------
+self.sae_weights_10 = build_stub_sae(
+    d_model=self.model_config.hidden_size,
+    d_sae=65536,
+    activation="relu",
+    seed=10)
+with app_memory_pool("sae_10"):
+    self.sae_10 = SparseAutoEncoder(
+        d_model=self.model_config.hidden_size,
+        d_sae=65536,
+        max_tokens=self.max_num_tokens,
+        activation="relu",
+        dtype=self.model_config.dtype,
+        device=self.device)
+self.sae_10.load_weights(*self.sae_weights_10.tensors)
+del self.sae_weights_10
+
+# --- layer 11 --------------------------------------------------------------
+self.sae_weights_11 = build_stub_sae(
+    d_model=self.model_config.hidden_size,
+    d_sae=65536,
+    activation="relu",
+    seed=11)
+with app_memory_pool("sae_11"):
+    self.sae_11 = SparseAutoEncoder(
+        d_model=self.model_config.hidden_size,
+        d_sae=65536,
+        max_tokens=self.max_num_tokens,
+        activation="relu",
+        dtype=self.model_config.dtype,
+        device=self.device)
+self.sae_11.load_weights(*self.sae_weights_11.tensors)
+del self.sae_weights_11
+
+# --- layer 12 --------------------------------------------------------------
+self.sae_weights_12 = build_stub_sae(
+    d_model=self.model_config.hidden_size,
+    d_sae=65536,
+    activation="relu",
+    seed=12)
+with app_memory_pool("sae_12"):
+    self.sae_12 = SparseAutoEncoder(
+        d_model=self.model_config.hidden_size,
+        d_sae=65536,
+        max_tokens=self.max_num_tokens,
+        activation="relu",
+        dtype=self.model_config.dtype,
+        device=self.device)
+self.sae_12.load_weights(*self.sae_weights_12.tensors)
+del self.sae_weights_12
+
+# --- layer 13 --------------------------------------------------------------
+self.sae_weights_13 = build_stub_sae(
+    d_model=self.model_config.hidden_size,
+    d_sae=65536,
+    activation="relu",
+    seed=13)
+with app_memory_pool("sae_13"):
+    self.sae_13 = SparseAutoEncoder(
+        d_model=self.model_config.hidden_size,
+        d_sae=65536,
+        max_tokens=self.max_num_tokens,
+        activation="relu",
+        dtype=self.model_config.dtype,
+        device=self.device)
+self.sae_13.load_weights(*self.sae_weights_13.tensors)
+del self.sae_weights_13
+
+# --- layer 14 --------------------------------------------------------------
+self.sae_weights_14 = build_stub_sae(
+    d_model=self.model_config.hidden_size,
+    d_sae=65536,
+    activation="relu",
+    seed=14)
+with app_memory_pool("sae_14"):
+    self.sae_14 = SparseAutoEncoder(
+        d_model=self.model_config.hidden_size,
+        d_sae=65536,
+        max_tokens=self.max_num_tokens,
+        activation="relu",
+        dtype=self.model_config.dtype,
+        device=self.device)
+self.sae_14.load_weights(*self.sae_weights_14.tensors)
+del self.sae_weights_14
+
+m.read(self.sae_0.run).layer([0]).submodule("mlp.post")
+m.read(self.sae_1.run).layer([1]).submodule("mlp.post")
+m.read(self.sae_2.run).layer([2]).submodule("mlp.post")
+m.read(self.sae_3.run).layer([3]).submodule("mlp.post")
+m.read(self.sae_4.run).layer([4]).submodule("mlp.post")
+m.read(self.sae_5.run).layer([5]).submodule("mlp.post")
+m.read(self.sae_6.run).layer([6]).submodule("mlp.post")
+m.read(self.sae_7.run).layer([7]).submodule("mlp.post")
+m.read(self.sae_8.run).layer([8]).submodule("mlp.post")
+m.read(self.sae_9.run).layer([9]).submodule("mlp.post")
+m.read(self.sae_10.run).layer([10]).submodule("mlp.post")
+m.read(self.sae_11.run).layer([11]).submodule("mlp.post")
+m.read(self.sae_12.run).layer([12]).submodule("mlp.post")
+m.read(self.sae_13.run).layer([13]).submodule("mlp.post")
+m.read(self.sae_14.run).layer([14]).submodule("mlp.post")

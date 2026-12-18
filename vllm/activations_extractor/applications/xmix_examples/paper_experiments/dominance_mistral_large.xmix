@@ -1,0 +1,48 @@
+# model: llama
+
+# Dominance score (arXiv:2506.12880, Eq. 3) -- Mistral-Large variant of
+# dominance.xmix for the paper's overhead sweep. See dominance.xmix for the
+# full description of the two passes, the requirements and how to inspect
+# the buffers; only the per-model notes are repeated here.
+#
+# Mistral-Large-Instruct-2411 (MistralForCausalLM) runs on vLLM's llama.py,
+# hence '# model: llama' (same as iti_mistral_large.xmix). 88 layers, 96 query
+# heads / 8 kv heads, head_dim 128, hidden 12288, served at TP=8 in bfloat16.
+# Everything geometric is read from the model config at construction
+# (num_query_heads is already the per-rank count: 12 heads at TP=8), so only
+# the layer window below is model-specific. No sliding window, unquantized
+# o_proj, FlashAttention backend: the kernel's requirements hold.
+#
+# Layer window: 7 layers at the same relative depth as Llama's 15..21 of 32,
+# i.e. 41..47 of 88 (window start = round(15/32 * 88)).
+#
+# Buffers: two of [7, max_num_seqs, heads_per_rank, max_sources] fp32 per
+# rank -- 2 x 7 x 32 x 12 x 2048 x 4 B = 44 MB at TP=8 with --max-num-seqs 32.
+# The a_j @ W_O GEMM is [max_num_seqs, 12288] x [12288, 1536] per rank.
+
+from vllm.v1.attention.ops.attn_score_export import (
+    AttnDominanceExport,
+    AttnScoreExportContext,
+)
+
+# `layers` is the single source of truth for which layers are exported: it
+# sizes the buffers, fixes the layer -> slot mapping, and steers_layer() below
+# consults it at install. Keep it equal to the .layer[lo:hi] window of the
+# read op at the bottom of this file.
+self.dominance_scores = AttnScoreExportContext(
+    max_num_reqs=self.max_num_reqs,
+    num_q_heads=self.num_query_heads,
+    max_sources=2048,
+    max_model_len=self.max_model_len,
+    block_size=self.cache_config.block_size,
+    device=self.device,
+    layers=list(range(41, 48)))
+
+self.dominance = AttnDominanceExport(
+    scores=self.dominance_scores,
+    hidden_size=self.model_config.hidden_size,
+    head_dim=self.model_config.get_head_size(),
+    model_dtype=self.model_config.dtype,
+    device=self.device)
+
+m.read(self.dominance.run).layer[41:47].submodule("attention.post")

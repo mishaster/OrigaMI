@@ -26,6 +26,7 @@
 
 import typing
 from collections.abc import Callable, Iterable
+from functools import partialmethod
 from itertools import islice
 
 import torch
@@ -60,12 +61,12 @@ from vllm.model_executor.model_loader.weight_utils import (
 )
 from vllm.sequence import IntermediateTensors
 
+from vllm.activations_extractor.toggle_registry import chain_hook
 from vllm.activations_extractor.write_activations import (
     at_least_half_positive,
     conditional_add_vector_to_activations,
     add_vector_to_activations,
     subtract_refusal_projection,
-    add_scaled_summed_vectors_per_token,
     EOLTokenDetector,
 )
 from vllm.utils.look_for_eol_func import EOL_TENSOR
@@ -111,8 +112,11 @@ class MixtralMoE(nn.Module):
         self.ep_rank = get_ep_group().rank_in_group
         self.ep_size = self.ep_group.size()
 
-        self.inside_moe_read_hook = None
-        self.inside_moe_write_hook = None
+        # Hook chains: read hooks then write hooks, in install order; chain_hook
+        # keeps the xmix install block's re-runs (every _dummy_run) idempotent
+        # so eager and captured forwards see the same chain.
+        self.inside_moe_read_hooks = []
+        self.inside_moe_write_hooks = []
         # Expert Parallelism Load balancing settings.
         vllm_config = get_current_vllm_config()
         parallel_config = vllm_config.parallel_config
@@ -156,9 +160,9 @@ class MixtralMoE(nn.Module):
         )
     def set_inside_moe_hook(self, probe: torch.nn.Module, type: str):
         if type == "r":
-            self.inside_moe_read_hook = probe
+            chain_hook(self.inside_moe_read_hooks, probe)
         elif type == "w":
-            self.inside_moe_write_hook = probe
+            chain_hook(self.inside_moe_write_hooks, probe)
 
     def forward(self, hidden_states: torch.Tensor,steered_tokens_num: torch.Tensor,) -> torch.Tensor:
         # NOTE: hidden_states can have either 1D or 2D shape.
@@ -166,10 +170,10 @@ class MixtralMoE(nn.Module):
         hidden_states = hidden_states.view(-1, self.hidden_size)
         # router_logits: (num_tokens, n_experts)
         router_logits, _ = self.gate(hidden_states)
-        if self.inside_moe_read_hook != None:
-            result = self.inside_moe_read_hook(router_logits) 
-        if self.inside_moe_write_hook != None:
-            self.inside_moe_write_hook(router_logits,steered_tokens_num) # Updates in place
+        for hook in self.inside_moe_read_hooks:
+            hook(router_logits)
+        for hook in self.inside_moe_write_hooks:
+            hook(router_logits,steered_tokens_num) # Updates in place
         final_hidden_states = self.experts(hidden_states, router_logits)
         return final_hidden_states.view(orig_shape)
 
@@ -245,6 +249,64 @@ class MixtralAttention(nn.Module):
             prefix=f"{prefix}.attn",
         )
 
+        # xMIx 'attention.pre_o_proj' hook point. Unlike the decoder-layer hooks,
+        # these live on the attention module because the activation they see —
+        # the per-head attention output — exists only inside this forward.
+        # Every hook slot is a chain so apps compose: the forward runs all read
+        # hooks, then all write hooks, in install order. Setters go through
+        # chain_hook, which drops a re-install of the same app (the xmix install
+        # block re-runs on every _dummy_run), so the chain is identical on every
+        # eager and captured forward — cudagraph-safe. Mirrors LlamaAttention.
+        self.pre_o_proj_read_hooks = []
+        self.pre_o_proj_write_hooks = []
+
+        # xMIx q/k/v hook points: 'attention.post_qkv.{q,k,v}' (right after the
+        # qkv split, pre-RoPE) and 'attention.pre_attn.{q,k,v}' (post-RoPE, just
+        # before self.attn). Head-sharded under TP like pre_o_proj; a read probe
+        # that needs every head is wrapped in toggle_registry.full_view at
+        # install. A pre_attn.k/v write lands in the KV cache (self.attn caches
+        # k/v), so it persists for every later token of the sequence.
+        self.qkv_hooks = {
+            point: {"r": [], "w": []}
+            for point in ("post_qkv_q", "post_qkv_k", "post_qkv_v",
+                          "pre_attn_q", "pre_attn_k", "pre_attn_v")
+        }
+
+    def set_pre_o_proj_hook(self, probe: torch.nn.Module, type: str):
+        if type == "r":
+            chain_hook(self.pre_o_proj_read_hooks, probe)
+        elif type == "w":
+            chain_hook(self.pre_o_proj_write_hooks, probe)
+
+    def _set_qkv_hook(self, point: str, probe: torch.nn.Module, type: str):
+        if type in ("r", "w"):
+            chain_hook(self.qkv_hooks[point][type], probe)
+
+    set_post_qkv_q_hook = partialmethod(_set_qkv_hook, "post_qkv_q")
+    set_post_qkv_k_hook = partialmethod(_set_qkv_hook, "post_qkv_k")
+    set_post_qkv_v_hook = partialmethod(_set_qkv_hook, "post_qkv_v")
+    set_pre_attn_q_hook = partialmethod(_set_qkv_hook, "pre_attn_q")
+    set_pre_attn_k_hook = partialmethod(_set_qkv_hook, "pre_attn_k")
+    set_pre_attn_v_hook = partialmethod(_set_qkv_hook, "pre_attn_v")
+
+    def _run_qkv_hook(self, point: str, x: torch.Tensor) -> torch.Tensor:
+        hooks = self.qkv_hooks[point]
+        if not hooks["r"] and not hooks["w"]:
+            return x
+        # q/k/v are views into the fused qkv buffer, and app_hook declares that
+        # it mutates its input. torch.compile's functionalization of a mutated
+        # view miscompiles once a second hook targets a view of the same buffer
+        # in one layer: it rebuilds the view on a clone of the wrong tensor and
+        # reads past its end (illegal memory access, layout-dependent). Giving
+        # the hook its own storage sidesteps that; a write hook then edits the
+        # clone, which is what flows on to RoPE / self.attn.
+        x = x.clone()
+        for hook in hooks["r"]:
+            hook(x, self.layer_idx)
+        for hook in hooks["w"]:
+            x = hook(x, self.layer_idx)
+        return x
+
     def forward(
         self,
         positions: torch.Tensor,
@@ -252,8 +314,22 @@ class MixtralAttention(nn.Module):
     ) -> torch.Tensor:
         qkv, _ = self.qkv_proj(hidden_states)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+        # Post-qkv Hook points: (n_tokens, num_heads|num_kv_heads * head_dim).
+        q = self._run_qkv_hook("post_qkv_q", q)
+        k = self._run_qkv_hook("post_qkv_k", k)
+        v = self._run_qkv_hook("post_qkv_v", v)
         q, k = self.rotary_emb(positions, q, k)
+        # Pre-attn Hook points: q/k after RoPE, as self.attn sees them.
+        q = self._run_qkv_hook("pre_attn_q", q)
+        k = self._run_qkv_hook("pre_attn_k", k)
+        v = self._run_qkv_hook("pre_attn_v", v)
         attn_output = self.attn(q, k, v)
+        # Pre-o_proj Hook point: per-head attention output,
+        # (n_tokens, num_heads * head_dim), head-sharded under TP.
+        for hook in self.pre_o_proj_read_hooks:
+            hook(attn_output, self.layer_idx)
+        for hook in self.pre_o_proj_write_hooks:
+            attn_output = hook(attn_output, self.layer_idx)
         output, _ = self.o_proj(attn_output)
         return output
 
@@ -292,36 +368,33 @@ class MixtralDecoderLayer(nn.Module):
         self.post_attention_layernorm = RMSNorm(
             config.hidden_size, eps=config.rms_norm_eps
         )
-        self.post_norm_pre_attn_read_hook = None
-        self.post_norm_pre_attn_write_hook = None
-        self.post_attn_pre_norm_read_hook = None
-        self.post_attn_pre_norm_write_hook = None
-        self.post_norm_pre_moe_read_hook = None
-        self.post_norm_pre_moe_write_hook = None
-        self.post_moe_read_hook = None
-        self.post_moe_write_hook = None
-        self.steering_flag = False
-
-    def set_steering_flag(self, flag: bool):
-        self.steering_flag = flag
+        # Hook chains (see MixtralMoE).
+        self.post_norm_pre_attn_read_hooks = []
+        self.post_norm_pre_attn_write_hooks = []
+        self.post_attn_pre_norm_read_hooks = []
+        self.post_attn_pre_norm_write_hooks = []
+        self.post_norm_pre_moe_read_hooks = []
+        self.post_norm_pre_moe_write_hooks = []
+        self.post_moe_read_hooks = []
+        self.post_moe_write_hooks = []
 
     def set_post_moe_hook(self, probe: torch.nn.Module, type: str):
         if type == "r":
-            self.post_moe_read_hook = probe
+            chain_hook(self.post_moe_read_hooks, probe)
         elif type == "w":
-            self.post_moe_write_hook = probe
+            chain_hook(self.post_moe_write_hooks, probe)
 
     def set_post_attn_pre_norm_hook(self, probe: torch.nn.Module, type: str):
         if type == "r":
-            self.post_attn_pre_norm_read_hook = probe
+            chain_hook(self.post_attn_pre_norm_read_hooks, probe)
         elif type == "w":
-            self.post_attn_pre_norm_write_hook = probe
+            chain_hook(self.post_attn_pre_norm_write_hooks, probe)
 
     def set_post_norm_pre_moe_hook(self, probe: torch.nn.Module, type: str):
         if type == "r":
-            self.post_norm_pre_moe_read_hook = probe
+            chain_hook(self.post_norm_pre_moe_read_hooks, probe)
         elif type == "w":
-            self.post_norm_pre_moe_write_hook = probe
+            chain_hook(self.post_norm_pre_moe_write_hooks, probe)
 
     def forward(
         self,
@@ -329,11 +402,7 @@ class MixtralDecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         residual: torch.Tensor | None,
         steering_vectors: torch.Tensor,
-        steered_tokens_index_vector: torch.Tensor,
         steered_tokens_num: torch.Tensor,
-        steered_indices_vectors: torch.Tensor,
-        vecs_per_token_num: torch.Tensor,
-        scaling_vecs_per_token: torch.Tensor,
     #) -> torch.Tensor:
     ) -> tuple[torch.Tensor, torch.Tensor]:
         # Self Attention
@@ -342,35 +411,30 @@ class MixtralDecoderLayer(nn.Module):
             hidden_states = self.input_layernorm(hidden_states)
         else:
             hidden_states, residual = self.input_layernorm(hidden_states, residual)
-        if self.post_norm_pre_attn_read_hook != None:
-            r1_out = self.post_norm_pre_attn_read_hook(hidden_states)
-        if self.post_norm_pre_attn_write_hook != None:
-            hidden_states = self.post_norm_pre_attn_write_hook(hidden_states)
+        for hook in self.post_norm_pre_attn_read_hooks:
+            hook(hidden_states)
+        for hook in self.post_norm_pre_attn_write_hooks:
+            hidden_states = hook(hidden_states, steering_vectors, steered_tokens_num)
         hidden_states = self.self_attn(
             positions=positions,
             hidden_states=hidden_states,
         )
-        if self.post_attn_pre_norm_read_hook != None:
-            r2_out = self.post_attn_pre_norm_read_hook(hidden_states)
-        if self.post_attn_pre_norm_write_hook != None:
-            hidden_states = self.post_attn_pre_norm_write_hook(hidden_states)
+        for hook in self.post_attn_pre_norm_read_hooks:
+            hook(hidden_states)
+        for hook in self.post_attn_pre_norm_write_hooks:
+            hidden_states = hook(hidden_states, steering_vectors, steered_tokens_num)
 
         # Fully Connected (MoE)
         hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
-        if self.post_norm_pre_moe_read_hook != None:
-            r3_out = self.post_norm_pre_moe_read_hook(hidden_states)
-        if self.post_norm_pre_moe_write_hook != None:
-            hidden_states = self.post_norm_pre_moe_write_hook(hidden_states)
+        for hook in self.post_norm_pre_moe_read_hooks:
+            hook(hidden_states)
+        for hook in self.post_norm_pre_moe_write_hooks:
+            hidden_states = hook(hidden_states, steering_vectors, steered_tokens_num)
         hidden_states = self.block_sparse_moe(hidden_states,steered_tokens_num)
-        if self.steering_flag == True:
-            hidden_states = add_scaled_summed_vectors_per_token(
-                hidden_states, steering_vectors, scaling_vecs_per_token,
-                steered_tokens_index_vector, steered_indices_vectors,
-                steered_tokens_num, vecs_per_token_num)
-        if self.post_moe_read_hook != None:
-            r4_out = self.post_moe_read_hook(hidden_states)
-        if self.post_moe_write_hook != None:
-            hidden_states = self.post_moe_write_hook(hidden_states, steering_vectors, steered_tokens_num)
+        for hook in self.post_moe_read_hooks:
+            hook(hidden_states)
+        for hook in self.post_moe_write_hooks:
+            hidden_states = hook(hidden_states, steering_vectors, steered_tokens_num)
         return hidden_states, residual
 
 
@@ -419,9 +483,11 @@ class MixtralModel(nn.Module):
         self.token_detector = None
 
     def init_token_detector(self):
-        #print("Misha Debug - init_token_detector - before constructor")
-        self.token_detector = EOLTokenDetector(eol_token_ids=EOL_TENSOR,vocab_size= self.vocab_size)
-        #print("Misha Debug - init_token_detector - after constructor")
+        #print("xMIx Debug - init_token_detector - before constructor")
+        #self.token_detector = EOLTokenDetector(eol_token_ids=EOL_TENSOR,vocab_size= self.vocab_size)
+        # xmix:anchor model_construct
+        pass
+        #print("xMIx Debug - init_token_detector - after constructor")
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
@@ -431,11 +497,7 @@ class MixtralModel(nn.Module):
         input_ids: torch.Tensor,
         positions: torch.Tensor,
         steering_vectors: torch.Tensor,
-        steered_tokens_index_vector: torch.Tensor,
         steered_tokens_num: torch.Tensor,
-        steered_indices_vectors: torch.Tensor,
-        vecs_per_token_num: torch.Tensor,
-        scaling_vecs_per_token: torch.Tensor,
         intermediate_tensors: IntermediateTensors | None,
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor | IntermediateTensors:
@@ -449,11 +511,13 @@ class MixtralModel(nn.Module):
             assert intermediate_tensors is not None
             hidden_states = intermediate_tensors["hidden_states"]
             residual = intermediate_tensors["residual"]
-        for layer in islice(self.layers, self.start_layer, self.end_layer):
+        for idx, layer in enumerate(
+            islice(self.layers, self.start_layer, self.end_layer)
+        ):
+            # xmix:anchor model_forward
             hidden_states, residual = layer(
                 positions, hidden_states, residual,
-                steering_vectors, steered_tokens_index_vector, steered_tokens_num,
-                steered_indices_vectors, vecs_per_token_num, scaling_vecs_per_token)
+                steering_vectors, steered_tokens_num)
             #if layer.self_attn.layer_idx == 0 and self.token_detector != None:
             #    self.token_detector(input_ids)
         if not get_pp_group().is_last_rank:
@@ -485,7 +549,7 @@ class MixtralModel(nn.Module):
         params_dict = dict(self.named_parameters())
         loaded_params: set[str] = set()
         expert_params_mapping = self.get_expert_mapping()
-        #self.token_detector = self.init_token_detector()
+        self.init_token_detector()
         for name, loaded_weight in weights:
             if self.quant_config is not None and (
                 scale_name := self.quant_config.get_cache_scale(name)
@@ -678,18 +742,13 @@ class MixtralForCausalLM(nn.Module, SupportsLoRA, SupportsPP, MixtureOfExperts):
         input_ids: torch.Tensor,
         positions: torch.Tensor,
         steering_vectors: torch.Tensor,
-        steered_tokens_index_vector: torch.Tensor,
         steered_tokens_num: torch.Tensor,
-        steered_indices_vectors: torch.Tensor,
-        vecs_per_token_num: torch.Tensor,
-        scaling_vecs_per_token: torch.Tensor,
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor | IntermediateTensors:
         hidden_states = self.model(
             input_ids, positions,
-            steering_vectors, steered_tokens_index_vector, steered_tokens_num,
-            steered_indices_vectors, vecs_per_token_num, scaling_vecs_per_token,
+            steering_vectors, steered_tokens_num,
             intermediate_tensors, inputs_embeds
         )
         return hidden_states

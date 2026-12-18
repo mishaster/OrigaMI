@@ -32,6 +32,7 @@ from vllm.v1.structured_output.backend_outlines import (
     validate_structured_output_request_outlines,
 )
 from vllm.v1.structured_output.backend_xgrammar import validate_xgrammar_grammar
+from vllm.activations_extractor.toggle_registry import validate_app_selection
 
 logger = init_logger(__name__)
 
@@ -181,6 +182,8 @@ class Processor:
         self._validate_logprobs(params)
         self._validate_sampling_params(params)
         self._validate_supported_sampling_params(params)
+        # xMIx: vllm_xargs.apps must name selectable apps (ValueError -> 400).
+        validate_app_selection(params.extra_args)
 
     def _validate_multi_modal_uuids(self, prompt: PromptType) -> None:
         """

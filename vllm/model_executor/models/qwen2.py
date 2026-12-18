@@ -37,8 +37,7 @@ from cuda.bindings import driver as cuda
 from vllm.activations_extractor.write_activations import at_least_half_positive,conditional_add_vector_to_activations
 from vllm.activations_extractor.write_activations import (add_vector_to_activations,
     subtract_refusal_projection,
-    add_scaled_summed_vectors_per_token,
-    EOLTokenDetector    
+    EOLTokenDetector
 )
 from vllm.utils.look_for_eol_func import EOL_TENSOR
 
@@ -270,10 +269,7 @@ class Qwen2DecoderLayer(nn.Module):
         self.post_attention_layernorm = RMSNorm(
             config.hidden_size, eps=config.rms_norm_eps
         )
-        self.steering_flag = False
         # 1. Create an empty graph
-    def set_steering_flag(self, flag: bool):
-        self.steering_flag = flag
     def set_post_mlp_hook(self, probe: torch.nn.Module, type:str):
         #assert (type == 'r' or type == 'w') ,f"Type mismatch: expected r/w, got {type}"
         if type == "r":
@@ -301,11 +297,7 @@ class Qwen2DecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         residual: torch.Tensor | None,
         steering_vectors : torch.Tensor ,
-        steered_tokens_index_vector : torch.Tensor,
         steered_tokens_num : torch.Tensor,
-        steered_indices_vectors : torch.Tensor,
-        vecs_per_token_num : torch.Tensor,
-        scaling_vecs_per_token : torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         # Self Attention
         if residual is None:
@@ -434,11 +426,7 @@ class Qwen2Model(nn.Module):
         input_ids: torch.Tensor,
         positions: torch.Tensor,
         steering_vectors : torch.Tensor ,
-        steered_tokens_index_vector : torch.Tensor,
         steered_tokens_num : torch.Tensor,
-        steered_indices_vectors : torch.Tensor,
-        vecs_per_token_num : torch.Tensor,
-        scaling_vecs_per_token : torch.Tensor,
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor | IntermediateTensors:
@@ -460,9 +448,9 @@ class Qwen2Model(nn.Module):
             if idx in self.aux_hidden_state_layers:
                 aux_hidden_states.append(hidden_states + residual)
             #hidden_states, residual = layer(positions, hidden_states, residual)
-            #if idx ==0 and self.token_detector != None:
-            #    self.token_detector.run(input_ids)
-            hidden_states, residual = layer(positions, hidden_states, residual , steering_vectors,steered_tokens_index_vector,steered_tokens_num,steered_indices_vectors,vecs_per_token_num,scaling_vecs_per_token)
+            if idx ==0 and self.token_detector != None:
+                self.token_detector.run(input_ids)
+            hidden_states, residual = layer(positions, hidden_states, residual , steering_vectors,steered_tokens_num)
 
         if not get_pp_group().is_last_rank:
             return IntermediateTensors(
@@ -600,16 +588,12 @@ class Qwen2ForCausalLM(nn.Module, SupportsLoRA, SupportsPP, SupportsEagle3):
         input_ids: torch.Tensor,
         positions: torch.Tensor,
         steering_vectors : torch.Tensor ,
-        steered_tokens_index_vector : torch.Tensor,
         steered_tokens_num : torch.Tensor,
-        steered_indices_vectors : torch.Tensor,
-        vecs_per_token_num : torch.Tensor,
-        scaling_vecs_per_token : torch.Tensor,
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor | IntermediateTensors:
         hidden_states = self.model(
-            input_ids, positions,steering_vectors, steered_tokens_index_vector,steered_tokens_num,steered_indices_vectors,vecs_per_token_num, scaling_vecs_per_token ,
+            input_ids, positions,steering_vectors, steered_tokens_num,
                        intermediate_tensors, inputs_embeds
         )
         #hidden_states = self.model(

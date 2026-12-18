@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" width="120" height="120" role="img" aria-label="OrigaMI logo">
+  <title>OrigaMI</title>
+  <g stroke="#ffffff" stroke-opacity="0.45" stroke-width="1" stroke-linejoin="round">
+  <polygon points="60,60 60,4 88,32" fill="#D9644A"/>
+  <polygon points="60,60 88,32 116,60" fill="#F08A6E"/>
+  <polygon points="60,60 116,60 88,88" fill="#E0A030"/>
+  <polygon points="60,60 88,88 60,116" fill="#F5C26B"/>
+  <polygon points="60,60 60,116 32,88" fill="#2A9D8F"/>
+  <polygon points="60,60 32,88 4,60" fill="#5CC2B5"/>
+  <polygon points="60,60 4,60 32,32" fill="#3D5A80"/>
+  <polygon points="60,60 32,32 60,4" fill="#6C8EBF"/>
+  </g>
+</svg>

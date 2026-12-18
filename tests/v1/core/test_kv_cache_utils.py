@@ -8,6 +8,7 @@ import pytest
 import torch
 
 import vllm.v1.core.kv_cache_utils as kv_cache_utils
+from vllm.activations_extractor import toggle_registry as tr
 from vllm.config import ModelConfig, SchedulerConfig, VllmConfig
 from vllm.lora.request import LoRARequest
 from vllm.multimodal.inputs import (
@@ -33,6 +34,7 @@ from vllm.v1.core.kv_cache_utils import (
     init_none_hash,
     is_kv_cache_spec_uniform,
     make_block_hash_with_group_id,
+    need_extra_keys,
     tensor_data,
 )
 from vllm.v1.kv_cache_interface import (
@@ -516,6 +518,93 @@ def test_generate_block_hash_extra_keys_lora():
     request.lora_request = None
     extra_keys, _ = generate_block_hash_extra_keys(request, 0, 3, 0)
     assert extra_keys is None
+
+
+# xMIx: the block hash keys on the effective write-app set of a request.
+@pytest.fixture
+def xmix_apps(monkeypatch):
+    monkeypatch.setattr(tr, "_WRITE_APPS",
+                        {"a": ["a_l0", "a", "kern_a"], "b": ["b"]})
+    monkeypatch.setattr(tr, "_APP_STATE", {})
+
+
+def _app_keys(extra_args):
+    """(block extra keys, need_extra_keys) of a request with ``extra_args``."""
+    request = make_request(request_id="0", prompt_token_ids=list(range(6)))
+    request.sampling_params.extra_args = extra_args
+    extra_keys, _ = generate_block_hash_extra_keys(request, 0, 3, 0)
+    return extra_keys, need_extra_keys(request)
+
+
+def test_app_key_omitted_equals_explicit_all(xmix_apps):
+    assert _app_keys(None) == (("xmix_apps=a,b",), True)
+    assert _app_keys({"apps": ["b", "a"]}) == (("xmix_apps=a,b",), True)
+    assert _app_keys({"apps": "b,a,a"}) == (("xmix_apps=a,b",), True)
+
+
+def test_app_key_empty_selection_hashes_as_upstream(xmix_apps):
+    assert _app_keys({"apps": []}) == (None, False)
+    tr.note_app_toggle("a", False)
+    tr.note_app_toggle("b", False)
+    assert _app_keys(None) == (None, False)
+    assert _app_keys({"apps": ["a", "b"]}) == (None, False)
+
+
+def test_app_key_follows_global_toggle(xmix_apps):
+    tr.note_app_toggle("a", False)
+    assert _app_keys(None) == (("xmix_apps=b",), True)
+    assert _app_keys({"apps": ["b"]}) == (("xmix_apps=b",), True)
+    assert _app_keys({"apps": ["a"]}) == (None, False)
+    # Idempotent; toggling back restores the original key.
+    tr.note_app_toggle("a", False)
+    assert _app_keys(None) == (("xmix_apps=b",), True)
+    tr.note_app_toggle("a", True)
+    assert _app_keys(None) == (("xmix_apps=a,b",), True)
+
+
+def test_app_key_per_layer_toggle_is_partial(xmix_apps):
+    tr.note_app_toggle("kern_a", False, layer=3)  # kernel alias of app a
+    assert _app_keys(None) == (("xmix_apps=a~partial,b",), True)
+    tr.note_app_toggle("a", True, layer=3)  # still partial
+    assert _app_keys(None) == (("xmix_apps=a~partial,b",), True)
+    tr.note_app_toggle("a", True)  # layer -1 restores
+    assert _app_keys(None) == (("xmix_apps=a,b",), True)
+    tr.note_app_toggle("b", True, layer=2)  # enabling a layer of an on app
+    assert _app_keys(None) == (("xmix_apps=a,b",), True)
+
+
+def test_app_key_ignores_non_write_apps(xmix_apps):
+    tr.note_app_toggle("xmix_scores", False)
+    # (names share no substring with the one-letter apps: matching is the
+    # registry's forgiving bidirectional substring rule)
+    tr.note_app_toggle("fused_moe_node", False, layer=0)
+    assert _app_keys(None) == (("xmix_apps=a,b",), True)
+
+
+def test_app_key_unknown_registry_falls_back_to_literal(monkeypatch):
+    monkeypatch.setattr(tr, "_WRITE_APPS", None)
+    monkeypatch.setattr(tr, "_APP_STATE", {})
+    assert _app_keys(None) == (None, False)
+    assert _app_keys({"apps": ["b", "a", "a"]}) == (("xmix_apps=a,b",), True)
+    tr.note_app_toggle("a", False)  # no registry: nothing to mirror
+    assert _app_keys({"apps": ["a"]}) == (("xmix_apps=a",), True)
+
+
+def test_app_key_no_write_apps_installed(monkeypatch):
+    monkeypatch.setattr(tr, "_WRITE_APPS", None)
+    monkeypatch.setattr(tr, "_APP_STATE", {"a": "disabled"})
+    tr.set_write_apps({})
+    assert tr._APP_STATE == {}
+    assert _app_keys(None) == (None, False)
+    assert _app_keys({"apps": ["a"]}) == (None, False)
+
+
+def test_effective_app_key_pure():
+    assert tr.effective_app_key({"apps": "a,b"}, {"a": [], "b": []},
+                                {"a": "disabled"}) == "xmix_apps=b"
+    assert tr.effective_app_key(None, {"a": [], "b": []},
+                                {"b": "partial"}) == "xmix_apps=a,b~partial"
+    assert tr.effective_app_key({"apps": ["zzz"]}, {"a": []}, {}) is None
 
 
 @pytest.mark.parametrize("hash_fn", [sha256, sha256_cbor])

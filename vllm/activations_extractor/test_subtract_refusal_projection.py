@@ -1,7 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+"""The SteeringVectorDotSubtractNormalized module must produce the same
+result as the free function subtract_refusal_projection it wraps.
+
+Run with:
+    pytest vllm/activations_extractor/test_subtract_refusal_projection.py -v
+or as a script.
+"""
+
+import pytest
 import torch
+
 from vllm.activations_extractor.write_activations import (
     SteeringVectorDotSubtractNormalized,
     subtract_refusal_projection,
@@ -17,19 +27,16 @@ def _run_module(x: torch.Tensor, r_normalized: torch.Tensor) -> torch.Tensor:
     mod = SteeringVectorDotSubtractNormalized(
         hidden_size=HIDDEN_SIZE,
         max_tokens=n_rows,
+        steering_vector=r_normalized.clone(),
+        vec_indices=torch.ones(n_rows, dtype=torch.int32, device=x.device),
         dtype=x.dtype,
         device=x.device,
     )
-    mod.r.copy_(r_normalized.unsqueeze(0))
-    mod.token_indices.copy_(
-        torch.arange(n_rows, dtype=torch.int32, device=x.device)
-    )
-    mod.n_valid_buf.copy_(
-        torch.tensor([n_rows], dtype=torch.int32, device=x.device)
-    )
-    return mod(x)
+    unused_n = torch.zeros(1, dtype=torch.int32, device=x.device)
+    return mod(x, mod.r, unused_n)
 
 
+@pytest.mark.parametrize("n_rows", [1, 8, 64, 512])
 def test_equivalence(n_rows: int, seed: int = 42):
     torch.manual_seed(seed)
     device = "cuda"
@@ -39,8 +46,9 @@ def test_equivalence(n_rows: int, seed: int = 42):
     x_mod = x_ref.clone()
     r = torch.randn(HIDDEN_SIZE, device=device, dtype=dtype)
     r_normalized = r / r.norm()
+    gate = torch.ones(n_rows, dtype=torch.int32, device=device)
 
-    subtract_refusal_projection(x_ref, r)
+    subtract_refusal_projection(x_ref, r, gate)
     _run_module(x_mod, r_normalized)
 
     assert torch.allclose(x_ref, x_mod, atol=TOLERANCE), (

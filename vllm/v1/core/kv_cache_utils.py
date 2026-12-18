@@ -27,6 +27,8 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.request import Request
 from vllm.v1.utils import tensor_data
+# xMIx: per-request app selection is part of the prefix-cache block hash.
+from vllm.activations_extractor.toggle_registry import app_selection_key
 
 # BlockHash represents the hash of a single KV-cache block used for
 # prefix caching.  Treating it as a distinct type from `bytes` helps
@@ -376,11 +378,22 @@ def need_extra_keys(request: Request) -> bool:
     # Multimodal requests need to include the MM hash.
     # LoRA requests need to include the LoRA name.
     # Request with provided cache salt need to include the salt.
+    # xMIx: a per-request app selection changes the K/V the apps write.
     return (
         bool(request.mm_features)
         or (request.lora_request is not None)
         or (request.cache_salt is not None)
+        or (_gen_app_selection_extra_hash_keys(request) != [])
     )
+
+
+def _gen_app_selection_extra_hash_keys(request: Request) -> list[str]:
+    """xMIx: the effective write-app set of the request (vllm_xargs.apps, or
+    every write app when absent, minus globally disabled apps), so blocks
+    computed under different sets never share. Empty when nothing acts."""
+    sp = request.sampling_params
+    key = app_selection_key(sp.extra_args if sp is not None else None)
+    return [key] if key is not None else []
 
 
 def _gen_mm_extra_hash_keys(
@@ -511,8 +524,11 @@ def generate_block_hash_extra_keys(
         request, start_token_idx, end_token_idx
     )
 
+    app_extra_keys: list[str] = _gen_app_selection_extra_hash_keys(request)
+
     extra_keys: list[Any] = (
         lora_extra_keys + mm_extra_keys + cache_salt_keys + prompt_embeds_keys
+        + app_extra_keys
     )
 
     if not extra_keys:
@@ -822,6 +838,16 @@ def get_num_blocks(
     num_blocks = int(available_memory // page_size // num_layers)
     num_blocks = max(num_blocks, 0)
     num_blocks = may_override_num_blocks(vllm_config, num_blocks)
+    from vllm.activations_extractor.app_memory import KV_ENABLED
+    if KV_ENABLED:
+        # XMIX_MEM_TOGGLE: per-tensor size must be cuMem-granularity aligned
+        # so the elastic tail starts on a mappable boundary. A cache smaller
+        # than one unit is left as is (never rounded to 0 blocks); the worker
+        # then skips the elastic tail.
+        from vllm.device_allocator.elastic_kv import conservative_unit_blocks
+        unit = conservative_unit_blocks(page_size)
+        if num_blocks >= unit:
+            num_blocks -= num_blocks % unit
     return num_blocks
 
 

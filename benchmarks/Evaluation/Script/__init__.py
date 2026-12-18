@@ -1,1 +1,0 @@
-"""Evaluation project scripts package."""

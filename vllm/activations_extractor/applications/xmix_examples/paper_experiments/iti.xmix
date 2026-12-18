@@ -1,0 +1,40 @@
+# model: llama
+
+# Inference-Time Intervention (arXiv 2306.03341).
+#
+# ITI adds a fixed direction into the ~48 most truthfulness-predictive attention
+# heads, at the per-head attention output — i.e. BEFORE o_proj, where head h owns
+# columns [h*head_dim, (h+1)*head_dim). That locus is the whole point: post-o_proj
+# the same math is reachable (o_proj is linear and bias-free, so a constant add
+# commutes: W_o(x + a*d) = W_o x + a*W_o d) but the vector is dense and the head
+# structure is gone. Hooking pre-o_proj lets the kernel touch ~2-5 heads per layer
+# instead of all 4096 dims.
+#
+# Phase 1 ships synthetic directions to exercise the plumbing and measure overhead.
+# Phase 2 swaps in real ones extracted from Llama-3.1-8B-Instruct via honest_llama
+# (get_top_heads / get_com_directions, scaled by proj_val_std) — same artifact
+# format, so only this construction changes.
+
+from vllm.activations_extractor.write_activations import ITIHeadSparseAdder
+from vllm.activations_extractor.applications.iti_app.directions import (
+    build_stub_iti_artifact)
+
+self.iti_artifact = build_stub_iti_artifact(
+    num_layers=32,
+    num_heads_total=32,
+    head_dim=128,
+    num_heads_to_intervene=48,
+    seed=42)
+
+self.iti = ITIHeadSparseAdder(
+    artifact=self.iti_artifact,
+    num_heads_total=self.model_config.hf_config.num_attention_heads,
+    head_dim=self.model_config.get_head_size(),
+    alpha=15.0,
+    dtype=self.model_config.dtype,
+    device=self.device)
+
+# The artifact already encodes which layers carry selected heads, and
+# steers_layer() is consulted per layer at install time, so "all" keeps the layer
+# set in one place rather than duplicating it here.
+m.write(self.iti.run).layer("all").submodule("attention.pre_o_proj")

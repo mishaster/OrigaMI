@@ -9,6 +9,7 @@ import logging
 from packaging import version
 
 from vllm.triton_utils import tl, triton
+from vllm.activations_extractor.toggle_registry import AppBitMixin, ungated_app_mask
 
 
 @torch.library.custom_op("mylib::load_sv", mutates_args=())
@@ -72,10 +73,19 @@ def add_scaled_vector_kernel(
       coeff_ptr,    # (1,) GPU scalar — multiplier (same dtype as x)
       n_rows,
       hidden_size,
+      app_mask_ptr,     # (max_tokens, N_WORDS) int64 per-request app mask
+      app_mask_stride,  # N_WORDS (0 = ungated: every row reads word 0)
+      app_word,
+      app_bitmask,      # int64 with this app's bit set
       BLOCK_SIZE: tl.constexpr,
 ):
       row         = tl.program_id(axis=0)
       col_block   = tl.program_id(axis=1)
+
+      # Per-request gate: skip rows whose request did not select this app.
+      bits = tl.load(app_mask_ptr + row * app_mask_stride + app_word)
+      if (bits & app_bitmask) == 0:
+            return
       col_offsets = col_block * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
       mask        = col_offsets < hidden_size
 
@@ -88,7 +98,7 @@ def add_scaled_vector_kernel(
                x + coeff * r, mask=mask)
 
 
-class SteeringVectorScaledAdder(torch.nn.Module):
+class SteeringVectorScaledAdder(AppBitMixin, torch.nn.Module):
     """
     nn.Module wrapper around add_scaled_vector_kernel.
 
@@ -130,6 +140,7 @@ class SteeringVectorScaledAdder(torch.nn.Module):
             coeff_t = coeff.reshape(1).to(dtype=r.dtype, device=r.device).clone()
         self.register_parameter('coeff',
             torch.nn.Parameter(coeff_t, requires_grad=False))
+        self._init_app_bit(r.device)
 
     def load_vector(self, r: torch.Tensor) -> None:
         assert r.shape == self.r.shape, \
@@ -153,6 +164,7 @@ class SteeringVectorScaledAdder(torch.nn.Module):
         add_scaled_vector_kernel[grid](
             x_2d, self.r, self.coeff,
             n_rows, hidden_size,
+            *self._gate_args(),
             BLOCK_SIZE=self._BLOCK_SIZE,
         )
         return x
@@ -181,7 +193,7 @@ def conditional_add_kernel(
       # float16 dtype matches x and y — avoids inductor mixed-dtype input processing bug
       # Value is 1.0 (add) or 0.0 (skip), written by condition_fn
 
-      #Misha Debug check
+      #xMIx Debug check
       cond_scale = tl.load(condition_ptr)  # scalar float16: 1.0 or 0.0
 
       x = tl.load(x_ptr + row * hidden_size + col_offsets, mask=mask)
@@ -190,7 +202,7 @@ def conditional_add_kernel(
       # Scalar cond_scale broadcasts across vector y:
       #   1.0 → add y,  0.0 → add nothing
       
-      #Misha Debug check
+      #xMIx Debug check
       result = x + cond_scale * y
       #result = x + y
       tl.store(x_ptr + row * hidden_size + col_offsets, result, mask=mask)
@@ -278,9 +290,18 @@ def dot_product_kernel(
       n_rows,
       hidden_size,
       vec_indices,
+      app_mask_ptr,     # (max_tokens, N_WORDS) int64 per-request app mask
+      app_mask_stride,  # N_WORDS (0 = ungated)
+      app_word,
+      app_bitmask,
       BLOCK_SIZE: tl.constexpr,
 ):
       row = tl.program_id(axis=0)
+
+      # Per-request gate (ANDed with the vec_indices gate below).
+      bits = tl.load(app_mask_ptr + row * app_mask_stride + app_word)
+      if (bits & app_bitmask) == 0:
+          return
 
       flag_run = tl.load(vec_indices + row)
       if flag_run == 0:
@@ -307,9 +328,18 @@ def subtract_projection_kernel(
       n_rows,
       hidden_size,
       vec_indices,
+      app_mask_ptr,     # (max_tokens, N_WORDS) int64 per-request app mask
+      app_mask_stride,  # N_WORDS (0 = ungated)
+      app_word,
+      app_bitmask,
       BLOCK_SIZE: tl.constexpr,
 ):
       row = tl.program_id(axis=0)
+
+      # Per-request gate (ANDed with the vec_indices gate below).
+      bits = tl.load(app_mask_ptr + row * app_mask_stride + app_word)
+      if (bits & app_bitmask) == 0:
+          return
 
       flag_run = tl.load(vec_indices + row)
       if flag_run == 0:
@@ -330,9 +360,12 @@ def subtract_projection_kernel(
 
 
 
-def subtract_refusal_projection(x: torch.Tensor, r: torch.Tensor, vec_indices: torch.Tensor) -> torch.Tensor:
+def subtract_refusal_projection(x: torch.Tensor, r: torch.Tensor, vec_indices: torch.Tensor,
+                                gate_args: tuple | None = None) -> torch.Tensor:
       """
       Removes the component of x along the refusal direction r, in-place.
+      gate_args: (app_mask, stride, word, bitmask) per-request gate from
+      AppBitMixin._gate_args(); None = ungated (every row passes).
 
       Equivalent to:
           r = r / r.norm()
@@ -358,8 +391,10 @@ def subtract_refusal_projection(x: torch.Tensor, r: torch.Tensor, vec_indices: t
       # float32 accumulation buffer — one scalar per row, zeroed before atomic adds
       dot_buf = torch.zeros(n_rows, device=x.device, dtype=torch.float32)
 
-      dot_product_kernel[grid](x_2d, r_norm, dot_buf, n_rows, hidden_size, vec_indices, BLOCK_SIZE=BLOCK_SIZE)
-      subtract_projection_kernel[grid](x_2d, r_norm, dot_buf, n_rows, hidden_size, vec_indices, BLOCK_SIZE=BLOCK_SIZE)
+      if gate_args is None:
+            gate_args = ungated_app_mask(x.device)
+      dot_product_kernel[grid](x_2d, r_norm, dot_buf, n_rows, hidden_size, vec_indices, *gate_args, BLOCK_SIZE=BLOCK_SIZE)
+      subtract_projection_kernel[grid](x_2d, r_norm, dot_buf, n_rows, hidden_size, vec_indices, *gate_args, BLOCK_SIZE=BLOCK_SIZE)
 
       return x
 
@@ -374,6 +409,10 @@ def add_scaled_summed_vectors_kernel(
       n_valid_ptr,          # scalar int32 — number of real rows in x for this pass
       n_vecs_per_token_ptr, # (max_tokens,) int32
       hidden_size,
+      app_mask_ptr,         # (max_tokens, N_WORDS) int64 per-request app mask
+      app_mask_stride,      # N_WORDS (0 = ungated)
+      app_word,
+      app_bitmask,
       MAX_VECS: tl.constexpr,
       BLOCK_V: tl.constexpr,  # power of 2 >= MAX_VECS
       BLOCK_C: tl.constexpr,
@@ -391,6 +430,11 @@ def add_scaled_summed_vectors_kernel(
             return
 
       if tl.load(mask_ptr + row) == 0:
+            return
+
+      # Per-request gate (after the n_valid check: the grid is max_tokens).
+      bits = tl.load(app_mask_ptr + row * app_mask_stride + app_word)
+      if (bits & app_bitmask) == 0:
             return
 
       n_vecs = tl.load(n_vecs_per_token_ptr + row)
@@ -429,6 +473,7 @@ def add_scaled_summed_vectors_per_token(
       vec_indices: torch.Tensor,         # (max_tokens, max_vecs) int32
       n_valid_buf: torch.Tensor,         # scalar int32
       n_vecs_per_token: torch.Tensor,    # (max_tokens,) int32
+      gate_args: tuple | None = None,    # per-request gate; None = ungated
 ) -> torch.Tensor:
       """
       For each selected token, scales each assigned vector and adds the sum to x:
@@ -448,17 +493,19 @@ def add_scaled_summed_vectors_per_token(
       max_vecs    = r.shape[0]
       BLOCK_V     = triton.next_power_of_2(max_vecs)
 
+      if gate_args is None:
+            gate_args = ungated_app_mask(x.device)
       add_scaled_summed_vectors_kernel[
             (max_tokens, triton.cdiv(hidden_size, BLOCK_C))
       ](
             x, r, scales, token_indices, vec_indices, n_valid_buf, n_vecs_per_token,
-            hidden_size, MAX_VECS=max_vecs, BLOCK_V=BLOCK_V, BLOCK_C=BLOCK_C,
+            hidden_size, *gate_args, MAX_VECS=max_vecs, BLOCK_V=BLOCK_V, BLOCK_C=BLOCK_C,
       )
 
       return x
 
 
-class SteeringVectorAdder(torch.nn.Module):
+class SteeringVectorAdder(AppBitMixin, torch.nn.Module):
     """
     nn.Module wrapper around add_scaled_summed_vectors_kernel.
 
@@ -529,6 +576,7 @@ class SteeringVectorAdder(torch.nn.Module):
             torch.nn.Parameter(
                 torch.zeros(max_tokens, dtype=torch.int32, device=device),
                 requires_grad=False))
+        self._init_app_bit(device)
 
     def load_vectors(self, r: torch.Tensor) -> None:
         """Copy steering vectors into the pre-allocated buffer.
@@ -583,6 +631,7 @@ class SteeringVectorAdder(torch.nn.Module):
             x, self.r, self.scales, self.input_map, self.vec_indices,
             n_valid_buf, self.n_vecs_per_token,
             self.hidden_size,
+            *self._gate_args(),
             MAX_VECS=self.max_vecs,
             BLOCK_V=self._block_v,
             BLOCK_C=self._BLOCK_C,
@@ -592,6 +641,146 @@ class SteeringVectorAdder(torch.nn.Module):
     def run(self, x: torch.Tensor, r: torch.Tensor,steered_tokens_num:torch.Tensor) -> torch.Tensor:
         #return self(x,steered_tokens_num)
         return self(x,steered_tokens_num)
+
+
+# ── ITI: head-sparse constant add at the pre-o_proj locus ─────────────────────
+# Inference-Time Intervention (arXiv 2306.03341) adds a fixed direction into a
+# small subset of attention heads. Hooked at 'attention.pre_o_proj', x is the
+# per-head attention output, (n_rows, local_num_heads * head_dim), so head h owns
+# columns [h*head_dim, (h+1)*head_dim). ITI selects ~48 of 1024 heads — 2-5 per
+# layer — so the grid is over selected heads: one program touches head_dim
+# columns, not the full hidden size. cols_ptr is the scatter table that makes
+# that possible; selected heads are not contiguous, so the column offset cannot
+# come from program_id arithmetic.
+@triton.jit
+def iti_head_add_kernel(
+      x_ptr,          # (n_rows, local_hidden) — modified in-place
+      cols_ptr,       # (k,) int32 — start column of each selected head
+      dirs_ptr,       # (k, HEAD_DIM) — direction per selected head, x's dtype
+      alpha_ptr,      # (1,) — strength, x's dtype. A tensor, not a Python float:
+                      # the kernel dereferences it at REPLAY, which is what makes
+                      # load_alpha work inside a captured CUDA graph.
+      local_hidden,
+      app_mask_ptr,     # (max_tokens, N_WORDS) int64 per-request app mask
+      app_mask_stride,  # N_WORDS (0 = ungated)
+      app_word,
+      app_bitmask,
+      HEAD_DIM: tl.constexpr,
+):
+      row  = tl.program_id(axis=0)          # token
+      slot = tl.program_id(axis=1)          # which selected head
+
+      # Per-request gate: skip rows whose request did not select this app.
+      bits = tl.load(app_mask_ptr + row * app_mask_stride + app_word)
+      if (bits & app_bitmask) == 0:
+          return
+
+      offs  = tl.arange(0, HEAD_DIM)
+      col0  = tl.load(cols_ptr + slot)
+      alpha = tl.load(alpha_ptr)
+      d     = tl.load(dirs_ptr + slot * HEAD_DIM + offs)
+
+      x_off = x_ptr + row * local_hidden + col0 + offs
+      tl.store(x_off, tl.load(x_off) + alpha * d)
+
+
+class ITIHeadSparseAdder(AppBitMixin, torch.nn.Module):
+    """ITI: x[:, h*D:(h+1)*D] += alpha * d_h, over a layer's selected heads.
+
+    Hooked at attention.pre_o_proj, where the tensor is head-sharded under TP:
+    rank k holds global heads [k*H/TP, (k+1)*H/TP). Constructed with GLOBAL head
+    ids; shards itself. o_proj's existing all-reduce then yields
+    sum_k W_o^(k)(x_k + a*d_k) = W_o x + a*W_o d, the intended intervention.
+
+    INVARIANT: performs no collective. That is what makes it safe for ranks to
+    disagree about whether the hook is installed at all (a rank owning none of a
+    layer's heads skips it). Adding a collective here would deadlock.
+
+    CUDA graph safety: every host-side value in forward() — the branch, the grid,
+    the parameter lookup — is a function of static configuration, never of
+    runtime tensor data, so baking them in at capture is correct. Parameters are
+    allocated once and only ever mutated in place.
+    """
+
+    def __init__(
+        self,
+        artifact:        dict,   # {layer: {"head_ids": int64 (k,), "dirs": (k, D)}}
+        num_heads_total: int,    # H, across all ranks; head ids are global
+        head_dim:        int,    # D
+        alpha:           float = 15.0,
+        dtype:           torch.dtype = torch.bfloat16,
+        device:          str = "cuda",
+    ):
+        super().__init__()
+        from vllm.distributed import (get_tensor_model_parallel_rank,
+                                      get_tensor_model_parallel_world_size)
+
+        assert head_dim & (head_dim - 1) == 0, \
+            f"head_dim must be a power of two, got {head_dim}"
+        tp_rank = get_tensor_model_parallel_rank()
+        tp_size = get_tensor_model_parallel_world_size()
+        assert num_heads_total % tp_size == 0
+
+        self.head_dim = head_dim
+        lo = tp_rank * (num_heads_total // tp_size)
+        hi = lo + num_heads_total // tp_size
+
+        # Heads this rank owns per layer. Layers absent (or zero) are skipped at
+        # install time — a Triton grid dimension of 0 is illegal.
+        self.local_head_counts: dict[int, int] = {}
+
+        for layer_idx, entry in artifact.items():
+            head_ids, dirs = entry["head_ids"], entry["dirs"]
+            keep = (head_ids >= lo) & (head_ids < hi)
+            k_local = int(keep.sum())
+            self.local_head_counts[layer_idx] = k_local
+            if k_local == 0:
+                continue
+
+            # Offsets are into the LOCAL tensor: global head id minus the first
+            # head this rank owns.
+            self.register_parameter(f"cols_{layer_idx}", torch.nn.Parameter(
+                ((head_ids[keep] - lo) * head_dim).to(device=device,
+                                                      dtype=torch.int32),
+                requires_grad=False))
+            self.register_parameter(f"dirs_{layer_idx}", torch.nn.Parameter(
+                dirs[keep].contiguous().to(device=device, dtype=dtype),
+                requires_grad=False))
+
+        self.register_parameter('alpha', torch.nn.Parameter(
+            torch.tensor([float(alpha)], dtype=dtype, device=device),
+            requires_grad=False))
+        self._init_app_bit(device)
+
+    def steers_layer(self, layer_idx: int) -> bool:
+        """Whether this rank has work here. The install site asks before setting
+        the hook, so no layer ever launches a zero-sized grid."""
+        return self.local_head_counts.get(layer_idx, 0) > 0
+
+    def load_alpha(self, a: float) -> None:
+        """Live strength change; 0.0 disables. The address is stable and the
+        kernel reads it at replay, so this takes effect inside a captured graph."""
+        self.alpha.fill_(a)
+
+    def forward(self, x: torch.Tensor, layer_idx: int) -> torch.Tensor:
+        k = self.local_head_counts.get(layer_idx, 0)
+        if k == 0:
+            return x
+        hidden = x.shape[-1]
+        iti_head_add_kernel[(x.numel() // hidden, k)](
+            x.view(-1, hidden),
+            getattr(self, f"cols_{layer_idx}"),
+            getattr(self, f"dirs_{layer_idx}"),
+            self.alpha,
+            hidden,
+            *self._gate_args(),
+            HEAD_DIM=self.head_dim,
+        )
+        return x
+
+    def run(self, x: torch.Tensor, layer_idx: int) -> torch.Tensor:
+        return self(x, layer_idx)
+
 
 @triton.jit
 def check_bigger_kernel(
@@ -960,7 +1149,7 @@ def subtract_projection_selected(
     )
     return x
 
-class SteeringVectorDotSubtractNormalized(torch.nn.Module):
+class SteeringVectorDotSubtractNormalized(AppBitMixin, torch.nn.Module):
     """
     nn.Module wrapper around fused_subtract_projection_selected_kernel.
 
@@ -1044,6 +1233,7 @@ class SteeringVectorDotSubtractNormalized(torch.nn.Module):
                 #torch.full((max_tokens,),1, dtype=torch.int32, device=device),
                 vec_indices,
                 requires_grad=False))
+        self._init_app_bit(self.r.device)
 
     #def load_vec_indices(self, vi: torch.Tensor) -> None:
         """Copy per-row steering flags into the pre-allocated buffer.
@@ -1094,7 +1284,7 @@ class SteeringVectorDotSubtractNormalized(torch.nn.Module):
         #    self.hidden_size, BLOCK_C=self._BLOCK_C,
         #)
         #return x
-        return subtract_refusal_projection(x,self.r,self.vec_indices)        
+        return subtract_refusal_projection(x,self.r,self.vec_indices, self._gate_args())
 
     #def run(self, x: torch.Tensor,steered_tokens_num : torch.Tensor) -> torch.Tensor:
     def run(self, x: torch.Tensor, r: torch.Tensor,steered_tokens_num:torch.Tensor) -> torch.Tensor:
@@ -1115,6 +1305,10 @@ def linear_select_write_kernel(
     vec_indices_ptr,  # (n_rows,) int32 — 0 = skip, non-zero = write
     n_valid_ptr,      # scalar int32
     hidden_size,
+    app_mask_ptr,     # (max_tokens, N_WORDS) int64 per-request app mask
+    app_mask_stride,  # N_WORDS (0 = ungated)
+    app_word,
+    app_bitmask,
     BLOCK_H: tl.constexpr,
 ):
     """
@@ -1132,6 +1326,11 @@ def linear_select_write_kernel(
     if flag == 0:
         return
 
+    # Per-request gate on the selected row (after the n_valid check).
+    bits = tl.load(app_mask_ptr + row * app_mask_stride + app_word)
+    if (bits & app_bitmask) == 0:
+        return
+
     offs  = tl.arange(0, BLOCK_H)
     mask  = offs < hidden_size
     x_raw = tl.load(x_ptr   + row * hidden_size + offs, mask=mask, other=0.0)
@@ -1139,7 +1338,7 @@ def linear_select_write_kernel(
     tl.store(x_ptr + row * hidden_size + offs, val.to(x_raw.dtype), mask=mask)
 
 
-class SteeringLinear(torch.nn.Module):
+class SteeringLinear(AppBitMixin, torch.nn.Module):
     """
     EasySteer Linear: replace selected token activations with W @ h + b.
 
@@ -1199,6 +1398,7 @@ class SteeringLinear(torch.nn.Module):
                 requires_grad=False))
         self.register_parameter('vec_indices',
             torch.nn.Parameter(vec_indices, requires_grad=False))
+        self._init_app_bit(device)
 
     def load_weights(self, W: torch.Tensor, b: torch.Tensor) -> None:
         """Copy linear transformation weights and bias.
@@ -1230,7 +1430,7 @@ class SteeringLinear(torch.nn.Module):
         # Triton scatter: out[row] → x[row] for selected+gated tokens only
         linear_select_write_kernel[(self.max_tokens,)](
             x, out, self.token_indices, self.vec_indices, self.n_valid_buf,
-            self.hidden_size, BLOCK_H=self._block_h,
+            self.hidden_size, *self._gate_args(), BLOCK_H=self._block_h,
         )
         return x
 

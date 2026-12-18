@@ -129,6 +129,10 @@ class EngineClient(ABC):
         """Reset the prefix cache"""
         ...
 
+    async def set_app_memory(self, app_key: str, enabled: bool) -> dict:
+        """XMIX_MEM_TOGGLE: toggle an app's kernels and memory."""
+        raise NotImplementedError
+
     @abstractmethod
     async def sleep(self, level: int = 1) -> None:
         """Sleep the engine"""

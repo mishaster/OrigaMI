@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from multiprocessing import shared_memory
 import numpy as np
 import torch
@@ -8,7 +10,7 @@ import socket
 import sys
 import os
 
-sys.path.append(os.path.abspath("/home/michael/Language-Model-SAEs/src/lm_saes"))
+# Requires the lm_saes package (Language-Model-SAEs) to be installed.
 
 from lm_saes.sae import SparseAutoEncoder
 
@@ -27,7 +29,7 @@ class ActivationServer() :
         self.app_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.app_socket.bind(("127.0.0.1", 0))
         self.pinned_staging = pinned_activations_buffer
-        #sae_path = "/home/michael/Llama-Scope/Llama3_1-8B-Base-LXR-8x/Llama3_1-8B-Base-L17R-8x"
+        #sae_path = "<path-to-Llama-Scope>/Llama3_1-8B-Base-LXR-8x/Llama3_1-8B-Base-L17R-8x"
         #with torch.device("cpu"):
         #    self.sae = SparseAutoEncoder.from_pretrained(sae_path)
         #self.sae = self.sae.to("cpu")
@@ -63,7 +65,7 @@ class ActivationServer() :
                 #pinned_staging_of_size = self.pinned_staging[i,:num_tokens]
                 self.shm_tensor[i,:num_tokens].copy_(self.pinned_staging[i,:num_tokens])
 
-            # Misha - Remove comment
+            # xMIx - Remove comment
             #print(f"Input Mean: {layer_17_hidden.mean()}, Input Max: {layer_17_hidden.max()}")
             #print(f"DEBUG: Input Tensor Device: {layer_17_hidden.device}")
             # Check a specific weight inside the SAE that caused the crash
@@ -79,12 +81,12 @@ class ActivationServer() :
             #print(f"A. server: top feats per token are:{top_feats_per_token}")
 
 
-            # Misha - end
+            # xMIx - end
 
             #features = self.sae.encode(layer_17_hidden) 
             #self.counter +=1
-            #print(f"Misha Debug - Activations_server- Received token activations num:{self.counter}")
-            #print(f"Misha debug - ACT. SERVER received: num_tokens:{num_tokens}")
+            #print(f"xMIx Debug - Activations_server- Received token activations num:{self.counter}")
+            #print(f"xMIx debug - ACT. SERVER received: num_tokens:{num_tokens}")
             # 2. If we reach this line, we were just woken up!
             #print("Activation Notification Received! Reading shared memory now...",flush=True)
             # Notify consumer of data arrival

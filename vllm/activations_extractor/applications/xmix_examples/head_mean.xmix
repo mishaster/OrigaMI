@@ -1,0 +1,62 @@
+# model: llama
+
+# Debug app for the TP full-view path at all six q/k/v hook points.
+#
+# HeadMeanProbe declares tp_view="full", so each rank all-gathers the tensor across
+# the TP group before the probe runs, and the probe averages over every head:
+#   <probe>.output[layer, :n]  = x.view(n, H, head_dim).mean(dim=1)
+#   <probe>.heads_seen[layer]  = H
+# One instance per hook point: each owns its per-layer buffers, and its attribute
+# name is its toggle app_key (head_mean_pre_attn_q, ...).
+#
+# Verify at any TP size, for Llama-3.1-8B:
+#   heads_seen == 32 for the q probes, 8 for the k/v probes (duplicate KV heads
+#   are dropped when tp_size > num_kv_heads), and every output matches a TP=1
+#   run at bf16 tolerance.
+# post_qkv.q/k differ from pre_attn.q/k by RoPE only; v is identical at both sites.
+
+from vllm.activations_extractor.read_activations import HeadMeanProbe
+
+self.head_mean_post_qkv_q = HeadMeanProbe(
+    num_layers=self.model_config.hf_config.num_hidden_layers,
+    head_dim=self.model_config.get_head_size(),
+    max_tokens=self.scheduler_config.max_num_batched_tokens,
+    dtype=self.model_config.dtype,
+    device=self.device)
+self.head_mean_post_qkv_k = HeadMeanProbe(
+    num_layers=self.model_config.hf_config.num_hidden_layers,
+    head_dim=self.model_config.get_head_size(),
+    max_tokens=self.scheduler_config.max_num_batched_tokens,
+    dtype=self.model_config.dtype,
+    device=self.device)
+self.head_mean_post_qkv_v = HeadMeanProbe(
+    num_layers=self.model_config.hf_config.num_hidden_layers,
+    head_dim=self.model_config.get_head_size(),
+    max_tokens=self.scheduler_config.max_num_batched_tokens,
+    dtype=self.model_config.dtype,
+    device=self.device)
+self.head_mean_pre_attn_q = HeadMeanProbe(
+    num_layers=self.model_config.hf_config.num_hidden_layers,
+    head_dim=self.model_config.get_head_size(),
+    max_tokens=self.scheduler_config.max_num_batched_tokens,
+    dtype=self.model_config.dtype,
+    device=self.device)
+self.head_mean_pre_attn_k = HeadMeanProbe(
+    num_layers=self.model_config.hf_config.num_hidden_layers,
+    head_dim=self.model_config.get_head_size(),
+    max_tokens=self.scheduler_config.max_num_batched_tokens,
+    dtype=self.model_config.dtype,
+    device=self.device)
+self.head_mean_pre_attn_v = HeadMeanProbe(
+    num_layers=self.model_config.hf_config.num_hidden_layers,
+    head_dim=self.model_config.get_head_size(),
+    max_tokens=self.scheduler_config.max_num_batched_tokens,
+    dtype=self.model_config.dtype,
+    device=self.device)
+
+m.read(self.head_mean_post_qkv_q.run).layer("all").submodule("attention.post_qkv.q")
+m.read(self.head_mean_post_qkv_k.run).layer("all").submodule("attention.post_qkv.k")
+m.read(self.head_mean_post_qkv_v.run).layer("all").submodule("attention.post_qkv.v")
+m.read(self.head_mean_pre_attn_q.run).layer("all").submodule("attention.pre_attn.q")
+m.read(self.head_mean_pre_attn_k.run).layer("all").submodule("attention.pre_attn.k")
+m.read(self.head_mean_pre_attn_v.run).layer("all").submodule("attention.pre_attn.v")

@@ -190,6 +190,94 @@ class Scheduler(SchedulerInterface):
         self.use_pp = self.parallel_config.pipeline_parallel_size > 1
         self.use_v2_model_runner = envs.VLLM_USE_V2_MODEL_RUNNER
 
+    def _preempt_request(self, request: Request, timestamp: float) -> None:
+        """Free a (no longer running) request's KV/encoder state and put it
+        back at the head of the waiting queue to be recomputed. The caller has
+        already removed it from `self.running`."""
+        self.kv_cache_manager.free(request)
+        self.encoder_cache_manager.free(request)
+        request.status = RequestStatus.PREEMPTED
+        request.num_computed_tokens = 0
+        request.num_preemptions += 1
+        if self.log_stats:
+            request.record_event(EngineCoreEventType.PREEMPTED, timestamp)
+        self.waiting.prepend_request(request)
+
+    def resize_kv_tail(self, delta_blocks: int, migrate: bool = False) -> dict:
+        """XMIX_MEM_TOGGLE: grow (delta > 0) or shrink (delta < 0) the block
+        pool at its tail. Runs as an engine utility between steps.
+
+        Shrink with `migrate`: in-use tail blocks are re-homed into free base
+        blocks (the returned "moves" are applied by the workers, data copy
+        and block-table remap, before the tail is unmapped) and running
+        requests are preempted, youngest first, only until enough base
+        blocks are free for that. Without it every running request holding
+        a tail block is preempted (recomputed from scratch, like an
+        in-schedule preemption). Cached tail blocks are evicted either way.
+        "block_ids" is the scheduler's block list of every request still
+        running, for the workers' consistency check. Grow assumes the
+        workers mapped the memory first.
+        """
+        preempted: list[str] = []
+        moves: list[tuple[int, int]] = []
+        block_ids: dict[str, tuple[list[int], ...]] | None = None
+        if delta_blocks > 0:
+            self.kv_cache_manager.grow_tail(delta_blocks)
+        elif delta_blocks < 0:
+            n = -delta_blocks
+            kvm = self.kv_cache_manager
+            cut = kvm.block_pool.num_gpu_blocks - n
+            owners = kvm.requests_holding_blocks_from(cut)
+            now = time.monotonic()
+            if migrate:
+                need = kvm.count_tail_in_use(cut)
+                have = kvm.count_free_below(cut)
+            # Youngest first, like the in-schedule path (`self.running.pop()`
+            # below): each victim is prepended to the waiting queue, so the
+            # LAST one preempted resumes FIRST. Walking the running list
+            # oldest-first would put the newest request at the head and make
+            # the oldest ones (most tokens to recompute, closest to finishing)
+            # resume last and, once resumed, sit at the end of `running` where
+            # in-schedule preemption takes them again. Freeing youngest-first
+            # also leaves the oldest requests' cached blocks at the LRU end of
+            # the free queue, so they are the last to be recycled.
+            for req in reversed(list(self.running)):
+                if req.request_id not in owners:
+                    continue
+                if migrate:
+                    if need <= have:
+                        break
+                    # Freeing this request returns the blocks only it holds:
+                    # its tail ones no longer need a home, its base ones
+                    # become homes.
+                    tail, base = kvm.exclusive_blocks(req.request_id, cut)
+                    need -= tail
+                    have += base
+                self.running.remove(req)
+                self._preempt_request(req, now)
+                preempted.append(req.request_id)
+            if migrate:
+                moves = kvm.migrate_tail_blocks(cut)
+            left = kvm.requests_holding_blocks_from(cut)
+            assert not left, (
+                f"tail blocks held by non-running requests {left}; "
+                "XMIX_MEM_TOGGLE cannot shrink")
+            kvm.shrink_tail(n)
+            block_ids = {req.request_id: kvm.request_block_ids(req.request_id)
+                         for req in self.running}
+            if preempted:
+                # Same one-step gap upstream enforces for in-schedule
+                # preemption (`if not preempted_reqs:` below): the next step
+                # must not resume these requests, because they were scheduled
+                # in the previous step and the model runner still holds them in
+                # its persistent batch. It drops them as "unscheduled" on that
+                # step; they resume normally on the step after.
+                self._preempted_between_steps = True
+        num_blocks = self.kv_cache_manager.block_pool.num_gpu_blocks
+        self.kv_cache_config.num_blocks = num_blocks
+        return {"num_gpu_blocks": num_blocks, "preempted": preempted,
+                "moves": moves, "block_ids": block_ids}
+
     def schedule(self) -> SchedulerOutput:
         # NOTE(woosuk) on the scheduling algorithm:
         # There's no "decoding phase" nor "prefill phase" in the scheduler.
@@ -322,17 +410,7 @@ class Scheduler(SchedulerInterface):
                     else:
                         preempted_req = self.running.pop()
 
-                    self.kv_cache_manager.free(preempted_req)
-                    self.encoder_cache_manager.free(preempted_req)
-                    preempted_req.status = RequestStatus.PREEMPTED
-                    preempted_req.num_computed_tokens = 0
-                    preempted_req.num_preemptions += 1
-                    if self.log_stats:
-                        preempted_req.record_event(
-                            EngineCoreEventType.PREEMPTED, scheduled_timestamp
-                        )
-
-                    self.waiting.prepend_request(preempted_req)
+                    self._preempt_request(preempted_req, scheduled_timestamp)
                     preempted_reqs.append(preempted_req)
                     if preempted_req == request:
                         # No more request to preempt. Cannot schedule this request.
@@ -397,7 +475,12 @@ class Scheduler(SchedulerInterface):
         skipped_waiting_requests = create_request_queue(self.policy)
 
         # Next, schedule the WAITING requests.
-        if not preempted_reqs:
+        # XMIX_MEM_TOGGLE: a tail shrink between steps counts as a preemption
+        # of this step for the same reason (see resize_kv_tail).
+        skip_waiting = bool(preempted_reqs) or getattr(
+            self, "_preempted_between_steps", False)
+        self._preempted_between_steps = False
+        if not skip_waiting:
             while self.waiting and token_budget > 0:
                 if len(self.running) == self.max_num_running_reqs:
                     break

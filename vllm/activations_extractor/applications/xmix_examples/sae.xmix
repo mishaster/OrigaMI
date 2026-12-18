@@ -1,0 +1,73 @@
+# model: llama
+
+# Sparse Autoencoder reconstruction.
+#
+# READ op: the SAE observes the activation and never modifies it. It encodes
+# into a wide, sparse feature space and decodes back, leaving the
+# reconstruction in its own output buffer (self.sae_20.output_buf) for a
+# downstream consumer; the model's forward pass is unaffected.
+#
+#     z     = act(x @ W_enc.T + b_enc)      # (n_tokens, d_sae)
+#     x_hat = z   @ W_dec.T + b_dec         # (n_tokens, d_model)  -> output_buf
+#
+# Encoder and decoder are fused into one Triton kernel tiled over tokens and
+# features, so the (n_tokens, d_sae) feature matrix is never materialised —
+# at d_sae=65536 that alone would be 268 MB of scratch. Only rows flagged in
+# vec_indices are reconstructed; the rest are copied through untouched.
+#
+# SAE weights are LAYER-SPECIFIC: an SAE trained on layer 20's residual stream
+# is meaningless applied to layer 21. So each layer gets its own instance and
+# its own m.read statement — hence the explicit per-layer construction below
+# rather than a .layer([20, 21]) list.
+#
+# Phase 1 ships stub weights to exercise the plumbing and measure overhead;
+# swap build_stub_sae for load_sae to run a real checkpoint:
+#
+#     from vllm.activations_extractor.sae_loader import load_sae
+#     self.sae_weights_20 = load_sae(
+#         "/path/to/gemma-scope/layer_20",
+#         d_model=self.model_config.hidden_size)
+#
+# load_sae reads SAELens directories (cfg.json + sae_weights.safetensors) and
+# Gemma Scope .npz files, transposing W_enc/W_dec into the layout the kernel
+# expects and rejecting checkpoints whose width does not match the model.
+# Gemma Scope SAEs are JumpReLU, so pass activation="jumprelu" and the loaded
+# threshold vector through to the constructor.
+
+from vllm.activations_extractor.sparse_autoencoder import SparseAutoEncoder
+from vllm.activations_extractor.sae_loader import build_stub_sae
+
+self.sae_weights_20 = build_stub_sae(
+    d_model=self.model_config.hidden_size,
+    d_sae=65536,
+    activation="relu",
+    seed=42)
+
+# max_tokens must be the scheduler's batch bound, not a literal: vLLM defaults
+# max_num_batched_tokens by UsageContext, so the same app sees 2048 under
+# `vllm serve` but 8192 under `vllm bench throughput` (the offline LLM class).
+# A hardcoded 2048 passes the first and trips forward()'s row assert on the
+# second, during memory profiling.
+# XMIX_MEM_TOGGLE=1: build inside the app's cuMem pool so the buffers can be
+# released/restored in place; a no-op context otherwise.
+with app_memory_pool("sae_20"):
+    self.sae_20 = SparseAutoEncoder(
+        d_model=self.model_config.hidden_size,
+        d_sae=65536,
+        max_tokens=self.max_num_tokens,
+        activation="relu",
+        dtype=self.model_config.dtype,
+        device=self.device)
+
+self.sae_20.load_weights(*self.sae_weights_20.tensors)
+
+# The stub/checkpoint tensors are fp32 on CPU and load_weights has already
+# copied them into the fp16 GPU buffers; holding the reference pins ~2 GB of
+# host RAM per rank for the process lifetime.
+del self.sae_weights_20
+
+# vec_indices defaults to all-ones, so every live token is reconstructed. Write
+# that buffer from an upstream condition kernel to restrict the work to
+# selected tokens — ungated rows are copied through to output_buf verbatim, so
+# gating is a compute saving rather than a change of meaning.
+m.read(self.sae_20.run).layer([20]).submodule("mlp.post")

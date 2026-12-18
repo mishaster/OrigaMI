@@ -1,0 +1,40 @@
+# model: llama
+
+# Debug app for the TP full-view path: the four sites that each worked in
+# isolation (post_qkv.q, post_qkv.v, pre_attn.q, pre_attn.v), combined. If this
+# fails, the problem is in combining hooks, not in any single site. See
+# head_mean.xmix for all six sites.
+#
+# Verify: heads_seen == 32 for the q probes, 8 for the v probes, at any TP size.
+
+from vllm.activations_extractor.read_activations import HeadMeanProbe
+
+self.head_mean_post_qkv_q = HeadMeanProbe(
+    num_layers=self.model_config.hf_config.num_hidden_layers,
+    head_dim=self.model_config.get_head_size(),
+    max_tokens=self.scheduler_config.max_num_batched_tokens,
+    dtype=self.model_config.dtype,
+    device=self.device)
+self.head_mean_post_qkv_v = HeadMeanProbe(
+    num_layers=self.model_config.hf_config.num_hidden_layers,
+    head_dim=self.model_config.get_head_size(),
+    max_tokens=self.scheduler_config.max_num_batched_tokens,
+    dtype=self.model_config.dtype,
+    device=self.device)
+self.head_mean_pre_attn_q = HeadMeanProbe(
+    num_layers=self.model_config.hf_config.num_hidden_layers,
+    head_dim=self.model_config.get_head_size(),
+    max_tokens=self.scheduler_config.max_num_batched_tokens,
+    dtype=self.model_config.dtype,
+    device=self.device)
+self.head_mean_pre_attn_v = HeadMeanProbe(
+    num_layers=self.model_config.hf_config.num_hidden_layers,
+    head_dim=self.model_config.get_head_size(),
+    max_tokens=self.scheduler_config.max_num_batched_tokens,
+    dtype=self.model_config.dtype,
+    device=self.device)
+
+m.read(self.head_mean_post_qkv_q.run).layer("all").submodule("attention.post_qkv.q")
+m.read(self.head_mean_post_qkv_v.run).layer("all").submodule("attention.post_qkv.v")
+m.read(self.head_mean_pre_attn_q.run).layer("all").submodule("attention.pre_attn.q")
+m.read(self.head_mean_pre_attn_v.run).layer("all").submodule("attention.pre_attn.v")

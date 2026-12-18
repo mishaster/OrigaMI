@@ -30,10 +30,10 @@ import torch
 from torch import nn
 from transformers import Qwen3Config
 
+from vllm.activations_extractor.toggle_registry import chain_hook
 from vllm.activations_extractor.write_activations import (
     add_vector_to_activations,
     subtract_refusal_projection,
-    add_scaled_summed_vectors_per_token,
     EOLTokenDetector,
     at_least_half_positive,
     conditional_add_vector_to_activations,
@@ -146,6 +146,22 @@ class Qwen3Attention(nn.Module):
         self.q_norm = RMSNorm(self.head_dim, eps=rms_norm_eps)
         self.k_norm = RMSNorm(self.head_dim, eps=rms_norm_eps)
 
+        # xMIx 'attention.pre_o_proj' hook point. Unlike the decoder-layer hooks,
+        # these live on the attention module because the activation they see —
+        # the per-head attention output — exists only inside this forward.
+        # Hook chains: read hooks then write hooks, in install order; chain_hook
+        # keeps the xmix install block's re-runs (every _dummy_run) idempotent
+        # so eager and captured forwards see the same chain.
+        self.pre_o_proj_read_hooks = []
+        self.pre_o_proj_write_hooks = []
+
+    def set_pre_o_proj_hook(self, probe: torch.nn.Module, type:str):
+        #assert type in ["r", "w"], "type must be either 'r' or 'w'"
+        if type == "r":
+            chain_hook(self.pre_o_proj_read_hooks, probe)
+        elif type == "w":
+            chain_hook(self.pre_o_proj_write_hooks, probe)
+
     def forward(
         self,
         positions: torch.Tensor,
@@ -162,6 +178,12 @@ class Qwen3Attention(nn.Module):
         k = k_by_head.view(k.shape)
         q, k = self.rotary_emb(positions, q, k)
         attn_output = self.attn(q, k, v)
+        # Pre-o_proj Hook point: per-head attention output,
+        # (n_tokens, num_heads * head_dim), head-sharded under TP.
+        for hook in self.pre_o_proj_read_hooks:
+            hook(attn_output, self.layer_idx)
+        for hook in self.pre_o_proj_write_hooks:
+            attn_output = hook(attn_output, self.layer_idx)
         output, _ = self.o_proj(attn_output)
         return output
 
@@ -181,14 +203,15 @@ class Qwen3DecoderLayer(nn.Module):
             config, "dual_chunk_attention_config", None
         )
 
-        self.post_norm_pre_attn_read_hook = None
-        self.post_norm_pre_attn_write_hook = None
-        self.post_attn_pre_norm_read_hook = None
-        self.post_attn_pre_norm_write_hook = None
-        self.post_norm_pre_mlp_read_hook = None
-        self.post_norm_pre_mlp_write_hook = None
-        self.post_mlp_read_hook = None
-        self.post_mlp_write_hook = None
+        # Hook chains (see Qwen3Attention).
+        self.post_norm_pre_attn_read_hooks = []
+        self.post_norm_pre_attn_write_hooks = []
+        self.post_attn_pre_norm_read_hooks = []
+        self.post_attn_pre_norm_write_hooks = []
+        self.post_norm_pre_mlp_read_hooks = []
+        self.post_norm_pre_mlp_write_hooks = []
+        self.post_mlp_read_hooks = []
+        self.post_mlp_write_hooks = []
         # By default, Qwen3 uses causal attention as it is a decoder-only model.
         # You can override the HF config with `is_causal=False` to enable
         # bidirectional attention, which is used in some embedding models
@@ -224,29 +247,25 @@ class Qwen3DecoderLayer(nn.Module):
         self.post_attention_layernorm = RMSNorm(
             config.hidden_size, eps=config.rms_norm_eps
         )
-        self.steering_flag = False
-
-    def set_steering_flag(self, flag: bool):
-        self.steering_flag = flag
     def set_post_mlp_hook(self, probe: torch.nn.Module, type:str):
         #assert (type == 'r' or type == 'w') ,f"Type mismatch: expected r/w, got {type}"
         if type == "r":
-            self.post_mlp_read_hook = probe
+            chain_hook(self.post_mlp_read_hooks, probe)
         elif type == "w":
-            self.post_mlp_write_hook = probe
+            chain_hook(self.post_mlp_write_hooks, probe)
 
     def set_post_attn_pre_norm_hook(self, probe: torch.nn.Module, type:str):
         #assert (type == 'r' or type == 'w') ,f"Type mismatch: expected r/w, got {type}"
         if type == "r":
-            self.post_attn_pre_norm_read_hook = probe
+            chain_hook(self.post_attn_pre_norm_read_hooks, probe)
         elif type == "w":
-            self.post_attn_pre_norm_write_hook = probe
+            chain_hook(self.post_attn_pre_norm_write_hooks, probe)
     def set_post_norm_pre_mlp_hook(self, probe: torch.nn.Module, type:str):
         #assert (type == 'r' or type == 'w') ,f"Type mismatch: expected r/w, got {type}"
         if type == "r":
-            self.post_norm_pre_mlp_read_hook = probe
+            chain_hook(self.post_norm_pre_mlp_read_hooks, probe)
         elif type == "w":
-            self.post_norm_pre_mlp_write_hook = probe
+            chain_hook(self.post_norm_pre_mlp_write_hooks, probe)
 
 
     def forward(
@@ -255,11 +274,7 @@ class Qwen3DecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         residual: torch.Tensor | None,
         steering_vectors : torch.Tensor ,
-        steered_tokens_index_vector : torch.Tensor,
         steered_tokens_num : torch.Tensor,
-        steered_indices_vectors : torch.Tensor,
-        vecs_per_token_num : torch.Tensor,
-        scaling_vecs_per_token : torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         # Self Attention
         if residual is None:
@@ -268,37 +283,36 @@ class Qwen3DecoderLayer(nn.Module):
         else:
             hidden_states, residual = self.input_layernorm(hidden_states, residual)
         # After layer_norm Hook point (/Before Attention)
-        if self.post_norm_pre_attn_read_hook != None:
-            r1_out = self.post_norm_pre_attn_read_hook(hidden_states)
-        if self.post_norm_pre_attn_write_hook != None:
-            hidden_states = self.post_norm_pre_attn_write_hook(hidden_states)
+        for hook in self.post_norm_pre_attn_read_hooks:
+            hook(hidden_states)
+        for hook in self.post_norm_pre_attn_write_hooks:
+            hidden_states = hook(hidden_states)
 
         hidden_states = self.self_attn(
             positions=positions,
             hidden_states=hidden_states,
         )
         # After Attention Hook point
-        if self.post_attn_pre_norm_read_hook != None:
-           r2_out = self.post_attn_pre_norm_read_hook(hidden_states)
-        if self.post_attn_pre_norm_write_hook != None:
-            hidden_states = self.post_attn_pre_norm_write_hook(hidden_states)
+        for hook in self.post_attn_pre_norm_read_hooks:
+            hook(hidden_states)
+        for hook in self.post_attn_pre_norm_write_hooks:
+            hidden_states = hook(hidden_states)
         # Fully Connected
         hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
         # After second layer_norm Hook point (/Before MLP)
-        if self.post_norm_pre_mlp_read_hook != None:
-            r3_out = self.post_norm_pre_mlp_read_hook(hidden_states)
-        if self.post_norm_pre_mlp_write_hook != None:
-            hidden_states = self.post_norm_pre_mlp_write_hook(hidden_states)
+        for hook in self.post_norm_pre_mlp_read_hooks:
+            hook(hidden_states)
+        for hook in self.post_norm_pre_mlp_write_hooks:
+            hidden_states = hook(hidden_states)
         hidden_states = self.mlp(hidden_states)
         # After MLP Hook point
         #if self.steering_flag == True:
         #    hidden_states = add_scaled_summed_vectors_per_token(hidden_states, steering_vectors,scaling_vecs_per_token ,steered_tokens_index_vector,steered_indices_vectors,
         #                    steered_tokens_num, vecs_per_token_num )
-        if self.post_mlp_read_hook != None:
-            r4_out = self.post_mlp_read_hook(hidden_states)
-        if self.post_mlp_write_hook != None:
-            #hidden_states = self.post_mlp_write_hook(hidden_states,steered_tokens_num)
-            hidden_states = self.post_mlp_write_hook(hidden_states,steering_vectors,steered_tokens_num)
+        for hook in self.post_mlp_read_hooks:
+            hook(hidden_states)
+        for hook in self.post_mlp_write_hooks:
+            hidden_states = hook(hidden_states,steering_vectors,steered_tokens_num)
         return hidden_states, residual
 
 
@@ -383,16 +397,12 @@ class Qwen3ForCausalLM(nn.Module, SupportsLoRA, SupportsPP, SupportsEagle3):
         input_ids: torch.Tensor,
         positions: torch.Tensor,
         steering_vectors : torch.Tensor ,
-        steered_tokens_index_vector : torch.Tensor,
         steered_tokens_num : torch.Tensor,
-        steered_indices_vectors : torch.Tensor,
-        vecs_per_token_num : torch.Tensor,
-        scaling_vecs_per_token : torch.Tensor,
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor | IntermediateTensors:
         hidden_states = self.model(
-            input_ids, positions,steering_vectors, steered_tokens_index_vector,steered_tokens_num,steered_indices_vectors,vecs_per_token_num, scaling_vecs_per_token ,
+            input_ids, positions,steering_vectors, steered_tokens_num,
                        intermediate_tensors, inputs_embeds
         )
         return hidden_states

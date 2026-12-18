@@ -9,6 +9,7 @@ import numpy as np
 import torch
 
 from vllm import envs
+from vllm.activations_extractor.toggle_registry import app_hook as xmix_app_hook
 from vllm.attention.backends.abstract import (
     AttentionBackend,
     AttentionImpl,
@@ -555,6 +556,27 @@ class FlashAttentionImpl(AttentionImpl):
                 "heads in the layer"
             )
 
+        # Dominance-score export (vllm/v1/attention/ops/attn_score_export.py):
+        # a ScoreLayerHandle installed by the model runner, or None. Idempotent
+        # assignment, so the install block may re-run on every _dummy_run.
+        self.attn_score_export = None
+
+    def set_attn_score_export(self, handle, layer_idx: int) -> None:
+        """Install this layer's ScoreLayerHandle.
+
+        Rejects configurations where a single LSE is not the true normalizer, or
+        where the gathered keys would need transforming before the dot product.
+        Failing here beats silently exporting wrong probabilities.
+        """
+        if self.logits_soft_cap:
+            raise NotImplementedError("attn score export does not support softcap")
+        if self.alibi_slopes is not None:
+            raise NotImplementedError("attn score export does not support ALiBi")
+        if self.kv_cache_dtype.startswith("fp8"):
+            raise NotImplementedError("attn score export does not support fp8 KV cache")
+        assert handle.layer_idx == layer_idx, (handle.layer_idx, layer_idx)
+        self.attn_score_export = handle
+
     def supports_quant_query_input(self) -> bool:
         return True
 
@@ -684,7 +706,34 @@ class FlashAttentionImpl(AttentionImpl):
                 )
                 return output
             else:
-                flash_attn_varlen_func(
+                # Dominance-score export: stash this call's tensors on the
+                # handle, keep the LSE FlashAttention computes anyway, and hand
+                # it to the registry-gated score kernel. Without a handle this
+                # is one attribute read and return_softmax_lse stays False.
+                score_handle = self.attn_score_export
+                if score_handle is not None:
+                    score_handle.begin_layer(
+                        query[:num_actual_tokens],
+                        key_cache,
+                        attn_metadata,
+                        self.scale,
+                        self.sliding_window[0],
+                    )
+                # xMIx 'attention.scores': a LayerHandle attached by the runner
+                # (vllm/activations_extractor/attn_scores.py) means this layer's
+                # sparse softmax rows are wanted. Keep the LSE FlashAttention
+                # computes anyway and hand it to the registry-gated recompute
+                # kernel; without a handle this is a single getattr.
+                xmix_scores = getattr(layer, "_xmix_scores", None)
+                fa_extra: dict = {}
+                if xmix_scores is not None:
+                    xmix_scores.begin_layer(
+                        query[:num_actual_tokens], key_cache, attn_metadata, self.scale
+                    )
+                    # 'fa' backend: candidate buffers for the in-kernel scan
+                    # (empty dict for the recompute backend).
+                    fa_extra = xmix_scores.fa_kwargs
+                fa_out = flash_attn_varlen_func(
                     q=query[:num_actual_tokens],
                     k=key_cache,
                     v=value_cache,
@@ -706,10 +755,24 @@ class FlashAttentionImpl(AttentionImpl):
                     v_descale=layer._v_scale.expand(descale_shape),
                     num_splits=attn_metadata.max_num_splits,
                     s_aux=self.sinks,
+                    return_softmax_lse=score_handle is not None or xmix_scores is not None,
+                    **fa_extra,
                 )
+                # Plain Python app_hook (not the custom op): this method
+                # already runs inside the opaque unified_attention op, and
+                # capture-time node recording is stream-based.
+                if score_handle is not None:
+                    xmix_app_hook(fa_out[1], score_handle.app_key)
+                if xmix_scores is not None:
+                    xmix_app_hook(fa_out[1], xmix_scores.app_key)
                 return output
 
         # Cascade attention (rare case).
+        if getattr(layer, "_xmix_scores", None) is not None:
+            logger.warning_once(
+                "xmix attention.scores: a cascade-attention step produces no scores "
+                "for this layer; start the server with --disable-cascade-attn"
+            )
         cascade_attention(
             output[:num_actual_tokens],
             query[:num_actual_tokens],
