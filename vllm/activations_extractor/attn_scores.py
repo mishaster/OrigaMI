@@ -430,17 +430,18 @@ class AttnScoresBuffers:
         device: str = "cuda",
         max_bytes: float | None = None,
         backend: str = "recompute",
-        cand_factor: int = 8,
-        fa_ascending: bool = True,
+        cand_factor: int = 32,
+        fa_ascending: bool = False,
     ):
         assert 0.0 <= t < 1.0, f"threshold t must be in [0, 1), got {t}"
         assert num_heads % num_kv_heads == 0
         assert backend in ("recompute", "fa"), f"unknown attention.scores backend {backend!r}"
         self.t = float(t)
         self.backend = backend
-        # fa backend: key-block order of the extraction kernel. True = block 0 first
-        # (tightest candidate bound); False = the vanilla kernel's order, which keeps
-        # the attention output bitwise identical to an unpatched server.
+        # fa backend: key-block order of the extraction kernel. False (default) = the
+        # vanilla kernel's order, which keeps the attention output bitwise identical
+        # to an unpatched server; True = block 0 first (tightest candidate bound, so
+        # cand_factor 8 suffices, but the output differs by bf16 rounding).
         self.fa_ascending = bool(fa_ascending)
         self.num_heads = num_heads
         self.num_kv_heads = num_kv_heads

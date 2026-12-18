@@ -501,6 +501,11 @@ class GPUModelRunner(
             # backend: "recompute" (LSE + Triton QK^T recompute, the verified
             # reference) or "fa" (in-kernel extraction; needs the patched
             # vllm-flash-attn build). CAND_FACTOR sizes the fa candidate rows.
+            # XMIX_ATTN_SCORES_FA_ORDER=desc|asc: key-block order of the fa kernel.
+            # desc (default) is the vanilla order: attention output bitwise identical
+            # to an unpatched server, but more candidates, hence the larger default
+            # CAND_FACTOR (32 vs 8 for asc).
+            _fa_ascending = os.environ.get("XMIX_ATTN_SCORES_FA_ORDER", "desc") == "asc"
             self.attn_scores = AttnScoresBuffers(
                 num_layers=self.model_config.hf_config.num_hidden_layers,
                 num_heads=self.model_config.get_num_attention_heads(self.parallel_config),
@@ -514,9 +519,9 @@ class GPUModelRunner(
                 device=self.device,
                 max_bytes=float(os.environ.get("XMIX_ATTN_SCORES_MAX_GB", "8")) * 2**30,
                 backend=os.environ.get("XMIX_ATTN_SCORES_BACKEND", "recompute"),
-                cand_factor=int(os.environ.get("XMIX_ATTN_SCORES_CAND_FACTOR", "8")),
-                # XMIX_ATTN_SCORES_FA_ORDER=asc|desc: key-block order of the fa kernel
-                fa_ascending=os.environ.get("XMIX_ATTN_SCORES_FA_ORDER", "asc") != "desc",
+                cand_factor=int(os.environ.get("XMIX_ATTN_SCORES_CAND_FACTOR",
+                                               "8" if _fa_ascending else "32")),
+                fa_ascending=_fa_ascending,
             )
             if self.cascade_attn_enabled:
                 logger.warning(

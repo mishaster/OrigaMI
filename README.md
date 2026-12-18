@@ -42,7 +42,7 @@ OrigaMI makes MI apps part of the serving system itself:
 | ⚡ **CUDA-graph native** | App kernels are nodes in vLLM's captured CUDA graphs. Nothing returns to the CPU on the critical path. |
 | 🎚️ **Per-request activation** | Toggle apps while serving, without restarting or draining requests, or choose which apps act on each request in the same batch. |
 | 🧠 **Dynamic memory** | A disabled app can hand its GPU memory to the KV cache and take it back when re-enabled. |
-| 🔍 **Attention scores** | Read sparse attention probabilities while keeping FlashAttention-level performance. |
+| 🔍 **Attention scores** | Read sparse attention probabilities while keeping FlashAttention-level performance, with the [FlashInspect](https://github.com/mishaster/FlashInspect) kernel. |
 
 Integrated with vLLM and evaluated on ten MI apps across four LLMs, OrigaMI's overhead is negligible: up to two orders of magnitude lower than existing frameworks. Per-request activation is up to 1,000× faster than the alternatives. See the [paper](https://arxiv.org/abs/2607.22595) for details.
 
@@ -345,9 +345,11 @@ Disabled unless the server is started with `XMIX_PROBE_DUMP=1`. Body: `{"n_token
 | `XMIX_ATTN_SCORES_THRESHOLD` | unset (off) | Enables attention scores: keep softmax entries with `P ≥ t`. Use with `--disable-cascade-attn` |
 | `XMIX_ATTN_SCORES_LAYERS` | all layers | Comma-separated layer indices, e.g. `0,5,12` |
 | `XMIX_ATTN_SCORES_MAX_GB` | `8` | GPU memory budget for the score buffers |
-| `XMIX_ATTN_SCORES_BACKEND` | `recompute` | `recompute` (works on a stock build) or `fa` (in-kernel extraction; needs FlashAttention-2 and a patched vllm-flash-attn build) |
+| `XMIX_ATTN_SCORES_BACKEND` | `recompute` | `recompute` (works on a stock build) or `fa`: in-kernel extraction with [FlashInspect](https://github.com/mishaster/FlashInspect) (build OrigaMI with `VLLM_FLASH_ATTN_SRC_DIR=<FlashInspect clone>`; head size 128, bf16) |
+| `XMIX_ATTN_SCORES_FA_ORDER` | `desc` | `fa` backend only. `desc`: the vanilla key-block order, attention output bitwise identical to an unpatched server. `asc`: tighter candidate bound, but the output differs by bf16 rounding, which can change generations at long context |
+| `XMIX_ATTN_SCORES_CAND_FACTOR` | `32` (`desc`) / `8` (`asc`) | `fa` backend only: candidate slots per row, as a multiple of the score capacity; an overflow is reported as an error |
 
-Debugging knobs (off by default): `XMIX_TOGGLE_DEBUG`, `XMIX_TOGGLE_GRAPH_EDITS`, `XMIX_TOGGLE_PROVENANCE`, `XMIX_PROVENANCE_APPS`, `XMIX_PROVENANCE_DUMP`, `XMIX_MEM_TOGGLE_DEBUG`, `XMIX_MEM_TOGGLE_SINK`, `XMIX_MEM_TOGGLE_ZERO_SCRATCH`, `XMIX_MEM_TOGGLE_KV_SELFTEST`, `XMIX_MEM_TOGGLE_KV_NO_UNMAP`, `XMIX_ATTN_SCORES_CAND_FACTOR`, `XMIX_ATTN_SCORES_FA_ORDER`, `XMIX_ATTN_SCORES_RECORD_LEN`, `XMIX_ATTN_SCORES_TRACK_REQ`.
+Debugging knobs (off by default): `XMIX_TOGGLE_DEBUG`, `XMIX_TOGGLE_GRAPH_EDITS`, `XMIX_TOGGLE_PROVENANCE`, `XMIX_PROVENANCE_APPS`, `XMIX_PROVENANCE_DUMP`, `XMIX_MEM_TOGGLE_DEBUG`, `XMIX_MEM_TOGGLE_SINK`, `XMIX_MEM_TOGGLE_ZERO_SCRATCH`, `XMIX_MEM_TOGGLE_KV_SELFTEST`, `XMIX_MEM_TOGGLE_KV_NO_UNMAP`, `XMIX_ATTN_SCORES_RECORD_LEN`, `XMIX_ATTN_SCORES_TRACK_REQ`.
 </details>
 
 ### Repository map
